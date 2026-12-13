@@ -1,0 +1,4 @@
+/.crystal/
+/bin/
+/lib/
+/shard.lock
