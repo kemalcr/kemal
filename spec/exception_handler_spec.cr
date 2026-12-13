@@ -51,6 +51,28 @@ describe "Kemal::ExceptionHandler" do
   end
 
   describe "a body written before the error" do
+    it "discards pending output under compression middleware for GET and HEAD" do
+      gzip true
+      error CustomExceptionType do
+        "replacement page"
+      end
+      get "/" do |env|
+        env.response.print "discard this"
+        raise CustomExceptionType.new
+      end
+
+      %w[identity gzip deflate].each do |coding|
+        %w[GET HEAD].each do |method|
+          request = HTTP::Request.new(method, "/", HTTP::Headers{"Accept-Encoding" => coding})
+          response = call_request_on_app(request)
+          response.status_code.should eq 500
+          response.headers["Content-Encoding"]?.should be_nil
+          response.headers["Content-Length"].should eq "replacement page".bytesize.to_s
+          response.body.should eq(method == "HEAD" ? "" : "replacement page")
+        end
+      end
+    end
+
     it "drops file metadata when an error replaces a buffered range" do
       Kemal.config.env = "production"
       get "/" do |env|

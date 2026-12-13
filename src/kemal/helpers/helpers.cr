@@ -416,6 +416,23 @@ private def attachment(env : HTTP::Server::Context, filename : String? = nil, di
   end
 end
 
+module Kemal
+  # The stdlib wraps even identity responses. Restore the original buffer
+  # or HEAD counter so Kemal can discard pending bytes on an exception.
+  class CompressHandler < HTTP::CompressHandler
+    def call(context : HTTP::Server::Context) : Nil
+      response = context.response
+      original = response.output
+      begin
+        super
+      rescue ex
+        response.output = original unless response.headers_sent? || response.closed?
+        raise ex
+      end
+    end
+  end
+end
+
 # Configures an `HTTP::Server::Response` to compress the response
 # output, either using gzip or deflate, depending on the `Accept-Encoding` request header.
 #
@@ -429,7 +446,7 @@ end
 # For static assets prefer `serve_static({"gzip" => true})`, which handles all three; a
 # `Vary: Accept-Encoding` header set by the application is the workaround for the rest.
 def gzip(status : Bool = false)
-  use HTTP::CompressHandler.new if status
+  use Kemal::CompressHandler.new if status
 end
 
 # Adds headers to `Kemal::StaticFileHandler`. This is especially useful for `CORS`.
