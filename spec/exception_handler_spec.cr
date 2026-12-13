@@ -51,6 +51,59 @@ describe "Kemal::ExceptionHandler" do
   end
 
   describe "a body written before the error" do
+    it "drops file metadata when an error replaces a buffered range" do
+      Kemal.config.env = "production"
+      get "/" do |env|
+        env.response.status_code = 206
+        env.response.headers["Content-Range"] = "bytes 1-4/16"
+        send_file env, "data".to_slice, filename: "report.txt"
+        raise "failed download"
+      end
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/"))
+      response.status_code.should eq 500
+      response.headers["Content-Range"]?.should be_nil
+      response.headers["Content-Disposition"]?.should be_nil
+      response.body.should contain "Kemal has encountered an error. (500)"
+    end
+
+    it "keeps the resource size when rendering a custom 416 page" do
+      error 416 { "out of range" }
+      get "/" do |env|
+        env.response.status_code = 416
+        env.response.headers["Content-Range"] = "bytes */16"
+        env.response.content_length = 0
+        ""
+      end
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/"))
+      response.status_code.should eq 416
+      response.headers["Content-Range"].should eq "bytes */16"
+      response.body.should eq "out of range"
+    end
+
+    it "recalculates the length and drops the discarded coding on GET and HEAD" do
+      error CustomExceptionType do
+        "replacement page"
+      end
+      get "/" do |env|
+        env.response.headers["X-Request-Id"] = "kept"
+        env.response.headers["Content-Encoding"] = "gzip"
+        env.response.content_length = 64
+        env.response.write(Bytes[0x1f, 0x8b, 0x08])
+        raise CustomExceptionType.new
+      end
+
+      %w[GET HEAD].each do |method|
+        response = call_request_on_app(HTTP::Request.new(method, "/"))
+        response.status_code.should eq 500
+        response.headers["Content-Length"].should eq "replacement page".bytesize.to_s
+        response.headers["Content-Encoding"]?.should be_nil
+        response.headers["X-Request-Id"].should eq "kept"
+        response.body.should eq(method == "HEAD" ? "" : "replacement page")
+      end
+    end
+
     it "is replaced by a custom status page" do
       error 403 do
         "forbidden page"

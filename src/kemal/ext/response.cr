@@ -14,11 +14,16 @@ class HTTP::Server::Response
   def discard_unsent_body : Bool
     return false if headers_sent?
 
+    # The replacement has its own length. Only a wrapper still installed
+    # on the output can apply the old coding to the new bytes.
+    headers.delete("Content-Length")
+    headers.delete("Content-Disposition")
+    # Drop the discarded file range but keep the size on a 416 response.
+    headers.delete("Content-Range") if status_code == 206
     case output = @output
-    when Output
+    when Output, Kemal::HeadRequestHandler::NullIO
       output.reset
-    when Kemal::HeadRequestHandler::NullIO
-      output.reset
+      headers.delete("Content-Encoding")
     end
     true
   end
