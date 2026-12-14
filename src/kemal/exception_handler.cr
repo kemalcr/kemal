@@ -66,11 +66,18 @@ module Kemal
 
     private def call_exception_with_status_code(context : HTTP::Server::Context, exception : Exception, status_code : Int32)
       return if end_connection_if_sent?(context)
-      context.response.discard_unsent_body
-      if !Kemal.config.error_handlers.empty? && Kemal.config.error_handlers.has_key?(status_code)
-        context.response.content_type = "text/html" unless context.response.headers.has_key?("Content-Type")
-        context.response.status_code = status_code
-        context.response.print Kemal.config.error_handlers[status_code].call(context, exception)
+      response = context.response
+      range = response.headers["Content-Range"]? if status_code == 416
+      response.discard_unsent_body
+      if handler = Kemal.config.error_handlers[status_code]?
+        response.content_type = "text/html" unless response.headers.has_key?("Content-Type")
+        response.status_code = status_code
+        body = handler.call(context, exception)
+        # The handler can change the status or supply its own resource size.
+        if range && response.status_code == 416 && !response.headers_sent?
+          response.headers["Content-Range"] ||= range
+        end
+        response.print body
         context
       end
     end

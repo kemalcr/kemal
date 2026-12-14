@@ -438,13 +438,15 @@ end
 #
 # Disabled by default.
 #
-# NOTE: This installs the standard library's `HTTP::CompressHandler`, which does not follow
-# RFC 9110 as closely as `send_file` does: it matches `Accept-Encoding` by word and so
-# ignores qvalues (`gzip;q=0` still gets a gzip body), it writes a bare RFC 1951 stream for
-# the `deflate` coding where HTTP asks for the zlib format of RFC 1950, and it adds no
-# `Vary: Accept-Encoding`, which leaves a shared cache free to serve the wrong variant.
-# For static assets prefer `serve_static({"gzip" => true})`, which handles all three; a
-# `Vary: Accept-Encoding` header set by the application is the workaround for the rest.
+# This installs `Kemal::CompressHandler`, a subclass of `HTTP::CompressHandler` that
+# restores the original output if an exception occurs before headers are sent.
+# Using `use HTTP::CompressHandler.new` directly skips this recovery.
+#
+# Compression still follows the standard library. It ignores qvalues (`gzip;q=0`
+# still gets a gzip body) and adds no `Vary: Accept-Encoding`. Older Crystal versions
+# also send raw deflate instead of the zlib format required by HTTP.
+# For static assets prefer `serve_static({"gzip" => true})`. For other responses,
+# set `Vary: Accept-Encoding` to keep shared caches from serving the wrong variant.
 def gzip(status : Bool = false)
   use Kemal::CompressHandler.new if status
 end

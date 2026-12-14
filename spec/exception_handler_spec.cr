@@ -89,6 +89,50 @@ describe "Kemal::ExceptionHandler" do
       response.body.should contain "Kemal has encountered an error. (500)"
     end
 
+    it "drops the unsatisfied range when an exception replaces a 416 with the built-in 500 page" do
+      Kemal.config.env = "production"
+      get "/" do |env|
+        env.response.status_code = 416
+        env.response.headers["Content-Range"] = "bytes */16"
+        raise "failed download"
+      end
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/"))
+      response.status_code.should eq 500
+      response.headers["Content-Range"]?.should be_nil
+    end
+
+    it "drops a manually set range before a custom exception handler runs" do
+      error CustomExceptionType do |env, _|
+        env.response.headers["Content-Range"]? || "no range"
+      end
+      get "/" do |env|
+        env.response.headers["Content-Range"] = "bytes 1-4/16"
+        raise CustomExceptionType.new
+      end
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/"))
+      response.status_code.should eq 500
+      response.headers["Content-Range"]?.should be_nil
+      response.body.should eq "no range"
+    end
+
+    it "drops the resource size if a custom 416 handler returns a different status" do
+      error 416 do |env|
+        env.response.status_code = 500
+        "failed download"
+      end
+      get "/" do |env|
+        env.response.status_code = 416
+        env.response.headers["Content-Range"] = "bytes */16"
+        ""
+      end
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/"))
+      response.status_code.should eq 500
+      response.headers["Content-Range"]?.should be_nil
+    end
+
     it "keeps the resource size when rendering a custom 416 page" do
       error 416 { "out of range" }
       get "/" do |env|
@@ -102,6 +146,22 @@ describe "Kemal::ExceptionHandler" do
       response.status_code.should eq 416
       response.headers["Content-Range"].should eq "bytes */16"
       response.body.should eq "out of range"
+    end
+
+    it "respects the resource size supplied by a custom 416 handler" do
+      error 416 do |env|
+        env.response.headers["Content-Range"] = "bytes */32"
+        "out of range"
+      end
+      get "/" do |env|
+        env.response.status_code = 416
+        env.response.headers["Content-Range"] = "bytes */16"
+        ""
+      end
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/"))
+      response.status_code.should eq 416
+      response.headers["Content-Range"].should eq "bytes */32"
     end
 
     it "recalculates the length and drops the discarded coding on GET and HEAD" do

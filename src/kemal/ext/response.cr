@@ -18,8 +18,7 @@ class HTTP::Server::Response
     # on the output can apply the old coding to the new bytes.
     headers.delete("Content-Length")
     headers.delete("Content-Disposition")
-    # Drop the discarded file range but keep the size on a 416 response.
-    headers.delete("Content-Range") if status_code == 206
+    headers.delete("Content-Range")
     case output = @output
     when Output, Kemal::HeadRequestHandler::NullIO
       output.reset
