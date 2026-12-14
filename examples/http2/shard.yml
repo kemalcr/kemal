@@ -4,6 +4,6 @@ version: 0.1.0
 dependencies:
   kemal:
     github: kemalcr/kemal
-  kemal-http2:
-    github: kemalcr/kemal-http2
-    version: 0.1.0-alpha.1
+  http2:
+    github: kemalcr/http2
+    version: 0.1.0-alpha.2

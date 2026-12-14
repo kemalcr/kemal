@@ -1,5 +1,5 @@
 require "kemal"
-require "kemal-http2"
+require "http2"
 
 get "/" do |env|
   "Negotiated #{env.request.version}\n"

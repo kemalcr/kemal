@@ -1,7 +1,7 @@
 # HTTP/2 over TLS
 
 This example uses the local Kemal checkout and the experimental
-[`kemal-http2` shard](https://github.com/kemalcr/kemal-http2).
+[`http2` shard](https://github.com/kemalcr/http2).
 The example's `shard.override.yml` points both the example and the adapter
 at this checkout. Installing Kemal alone keeps the HTTP/1.1 listener.
 
@@ -39,7 +39,7 @@ that `curl -V` lists `HTTP2` and that you connected directly to this listener.
 
 ## Use in an application
 
-Add only the `kemal-http2` dependency from `shard.yml` to your existing
+Add only the `http2` dependency from `shard.yml` to your existing
 Kemal app. Leave the local override here. Register routes and middleware
 first, then pass a dedicated TLS context to `Kemal::HTTP2.enable` before
 `Kemal.run`. Requiring the shard alone leaves the default listener in place.
