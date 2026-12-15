@@ -14,11 +14,15 @@ class HTTP::Server::Response
   def discard_unsent_body : Bool
     return false if headers_sent?
 
+    # The replacement has its own length. Only a wrapper still installed
+    # on the output can apply the old coding to the new bytes.
+    headers.delete("Content-Length")
+    headers.delete("Content-Disposition")
+    headers.delete("Content-Range")
     case output = @output
-    when Output
+    when Output, Kemal::HeadRequestHandler::NullIO
       output.reset
-    when Kemal::HeadRequestHandler::NullIO
-      output.reset
+      headers.delete("Content-Encoding")
     end
     true
   end

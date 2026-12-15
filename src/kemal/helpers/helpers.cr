@@ -416,20 +416,39 @@ private def attachment(env : HTTP::Server::Context, filename : String? = nil, di
   end
 end
 
+module Kemal
+  # The stdlib wraps even identity responses. Restore the original buffer
+  # or HEAD counter so Kemal can discard pending bytes on an exception.
+  class CompressHandler < HTTP::CompressHandler
+    def call(context : HTTP::Server::Context) : Nil
+      response = context.response
+      original = response.output
+      begin
+        super
+      rescue ex
+        response.output = original unless response.headers_sent? || response.closed?
+        raise ex
+      end
+    end
+  end
+end
+
 # Configures an `HTTP::Server::Response` to compress the response
 # output, either using gzip or deflate, depending on the `Accept-Encoding` request header.
 #
 # Disabled by default.
 #
-# NOTE: This installs the standard library's `HTTP::CompressHandler`, which does not follow
-# RFC 9110 as closely as `send_file` does: it matches `Accept-Encoding` by word and so
-# ignores qvalues (`gzip;q=0` still gets a gzip body), it writes a bare RFC 1951 stream for
-# the `deflate` coding where HTTP asks for the zlib format of RFC 1950, and it adds no
-# `Vary: Accept-Encoding`, which leaves a shared cache free to serve the wrong variant.
-# For static assets prefer `serve_static({"gzip" => true})`, which handles all three; a
-# `Vary: Accept-Encoding` header set by the application is the workaround for the rest.
+# This installs `Kemal::CompressHandler`, a subclass of `HTTP::CompressHandler` that
+# restores the original output if an exception occurs before headers are sent.
+# Using `use HTTP::CompressHandler.new` directly skips this recovery.
+#
+# Compression still follows the standard library. It ignores qvalues (`gzip;q=0`
+# still gets a gzip body) and adds no `Vary: Accept-Encoding`. Older Crystal versions
+# also send raw deflate instead of the zlib format required by HTTP.
+# For static assets prefer `serve_static({"gzip" => true})`. For other responses,
+# set `Vary: Accept-Encoding` to keep shared caches from serving the wrong variant.
 def gzip(status : Bool = false)
-  use HTTP::CompressHandler.new if status
+  use Kemal::CompressHandler.new if status
 end
 
 # Adds headers to `Kemal::StaticFileHandler`. This is especially useful for `CORS`.

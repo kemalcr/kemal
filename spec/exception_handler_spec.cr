@@ -51,6 +51,141 @@ describe "Kemal::ExceptionHandler" do
   end
 
   describe "a body written before the error" do
+    it "discards pending output under compression middleware for GET and HEAD" do
+      gzip true
+      error CustomExceptionType do
+        "replacement page"
+      end
+      get "/" do |env|
+        env.response.print "discard this"
+        raise CustomExceptionType.new
+      end
+
+      %w[identity gzip deflate].each do |coding|
+        %w[GET HEAD].each do |method|
+          request = HTTP::Request.new(method, "/", HTTP::Headers{"Accept-Encoding" => coding})
+          response = call_request_on_app(request)
+          response.status_code.should eq 500
+          response.headers["Content-Encoding"]?.should be_nil
+          response.headers["Content-Length"].should eq "replacement page".bytesize.to_s
+          response.body.should eq(method == "HEAD" ? "" : "replacement page")
+        end
+      end
+    end
+
+    it "drops file metadata when an error replaces a buffered range" do
+      Kemal.config.env = "production"
+      get "/" do |env|
+        env.response.status_code = 206
+        env.response.headers["Content-Range"] = "bytes 1-4/16"
+        send_file env, "data".to_slice, filename: "report.txt"
+        raise "failed download"
+      end
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/"))
+      response.status_code.should eq 500
+      response.headers["Content-Range"]?.should be_nil
+      response.headers["Content-Disposition"]?.should be_nil
+      response.body.should contain "Kemal has encountered an error. (500)"
+    end
+
+    it "drops the unsatisfied range when an exception replaces a 416 with the built-in 500 page" do
+      Kemal.config.env = "production"
+      get "/" do |env|
+        env.response.status_code = 416
+        env.response.headers["Content-Range"] = "bytes */16"
+        raise "failed download"
+      end
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/"))
+      response.status_code.should eq 500
+      response.headers["Content-Range"]?.should be_nil
+    end
+
+    it "drops a manually set range before a custom exception handler runs" do
+      error CustomExceptionType do |env, _|
+        env.response.headers["Content-Range"]? || "no range"
+      end
+      get "/" do |env|
+        env.response.headers["Content-Range"] = "bytes 1-4/16"
+        raise CustomExceptionType.new
+      end
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/"))
+      response.status_code.should eq 500
+      response.headers["Content-Range"]?.should be_nil
+      response.body.should eq "no range"
+    end
+
+    it "drops the resource size if a custom 416 handler returns a different status" do
+      error 416 do |env|
+        env.response.status_code = 500
+        "failed download"
+      end
+      get "/" do |env|
+        env.response.status_code = 416
+        env.response.headers["Content-Range"] = "bytes */16"
+        ""
+      end
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/"))
+      response.status_code.should eq 500
+      response.headers["Content-Range"]?.should be_nil
+    end
+
+    it "keeps the resource size when rendering a custom 416 page" do
+      error 416 { "out of range" }
+      get "/" do |env|
+        env.response.status_code = 416
+        env.response.headers["Content-Range"] = "bytes */16"
+        env.response.content_length = 0
+        ""
+      end
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/"))
+      response.status_code.should eq 416
+      response.headers["Content-Range"].should eq "bytes */16"
+      response.body.should eq "out of range"
+    end
+
+    it "respects the resource size supplied by a custom 416 handler" do
+      error 416 do |env|
+        env.response.headers["Content-Range"] = "bytes */32"
+        "out of range"
+      end
+      get "/" do |env|
+        env.response.status_code = 416
+        env.response.headers["Content-Range"] = "bytes */16"
+        ""
+      end
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/"))
+      response.status_code.should eq 416
+      response.headers["Content-Range"].should eq "bytes */32"
+    end
+
+    it "recalculates the length and drops the discarded coding on GET and HEAD" do
+      error CustomExceptionType do
+        "replacement page"
+      end
+      get "/" do |env|
+        env.response.headers["X-Request-Id"] = "kept"
+        env.response.headers["Content-Encoding"] = "gzip"
+        env.response.content_length = 64
+        env.response.write(Bytes[0x1f, 0x8b, 0x08])
+        raise CustomExceptionType.new
+      end
+
+      %w[GET HEAD].each do |method|
+        response = call_request_on_app(HTTP::Request.new(method, "/"))
+        response.status_code.should eq 500
+        response.headers["Content-Length"].should eq "replacement page".bytesize.to_s
+        response.headers["Content-Encoding"]?.should be_nil
+        response.headers["X-Request-Id"].should eq "kept"
+        response.body.should eq(method == "HEAD" ? "" : "replacement page")
+      end
+    end
+
     it "is replaced by a custom status page" do
       error 403 do
         "forbidden page"
