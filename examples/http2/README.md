@@ -5,9 +5,10 @@ This example uses the local Kemal checkout and the experimental
 The example's `shard.override.yml` points both the example and the adapter
 at this checkout. Installing Kemal alone keeps the HTTP/1.1 listener.
 
-Use Kemal 1.15.x with Crystal 1.12 or later in the 1.x series, Shards,
-OpenSSL, pkg-config and the libnghttp2 development files. Check that
-`curl -V` lists `HTTP2` before running the example.
+See the [http2 requirements](https://github.com/kemalcr/http2/blob/v0.1.0-alpha.3/README.md#requirements)
+for supported Kemal and Crystal versions. Install Shards, OpenSSL, pkg-config
+and the libnghttp2 development files. Check that `curl -V` lists `HTTP2`
+before running the example.
 
 - Debian or Ubuntu — `sudo apt-get install libnghttp2-dev libssl-dev pkg-config openssl`
 - macOS — `brew install libnghttp2 pkg-config openssl@3`
