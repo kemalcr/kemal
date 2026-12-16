@@ -140,6 +140,13 @@ Yes. Kemal has been used in production since 2015 with 5M+ downloads.
 
 Yes, built-in. No extra dependencies needed.
 
+**Can I serve HTTP/2?**
+
+Kemal uses HTTP/1.1 by default. The [experimental HTTP/2 example](examples/http2)
+uses [`kemalcr/http2`](https://github.com/kemalcr/http2) to negotiate HTTP/2
+or HTTP/1.1 on one TLS listener. Only applications that install the adapter
+need libnghttp2.
+
 **Can I build a REST API with Kemal?**
 
 Yes. JSON handling is built-in. Return hashes or JSON directly from routes.
