@@ -210,39 +210,24 @@ class SplatGuard(*T) < ScopedGuard
   only ["/admin", "/api/*"], "*"
 end
 
-# Generic handlers without any rules, which answer every request.
-class GenericHandler(T) < Kemal::Handler
-  def initialize(@value : T)
-  end
-
+# `call` is here because older Crystal, such as 1.19, does not run the one of a
+# generic handler.
+abstract class OnlyGuard < Kemal::Handler
   def call(env)
-    env.response.print "generic #{@value}"
-  end
-end
-
-class TypedGenericHandler(T) < Kemal::Handler
-  def initialize(@value : T)
-  end
-
-  def call(context : HTTP::Server::Context)
-    context.response.print "typed generic #{@value}"
+    return call_next(env) unless only_match?(env)
+    env.response.print self.class.name
   end
 end
 
 # Rules can also be declared in a method, for the paths an app passes in. They add
 # up per type, so every example takes another one for *role*.
-class ConfiguredGuard(T) < Kemal::Handler
+class ConfiguredGuard(T) < OnlyGuard
   def initialize(@role : T, paths : Array(String), method : String = "*")
     only paths, method
   end
 
   def self.protect(paths : Array(String))
     only paths, "*"
-  end
-
-  def call(env)
-    return call_next(env) unless only_match?(env)
-    env.response.print self.class.name
   end
 end
 
@@ -672,18 +657,6 @@ describe "Handler" do
     it "applies the rules of a generic handler with #{guard}" do
       guarded(guard.new).should eq(["GET /admin", "POST /admin", "GET /api/x", "POST /api/x", "POST /api/login"])
     end
-  end
-
-  it "runs a generic handler" do
-    use GenericHandler.new(:one)
-    get("/") { "open" }
-    call_request_on_app(HTTP::Request.new("GET", "/")).body.should eq("generic one")
-  end
-
-  it "runs a generic handler that restricts the context" do
-    use TypedGenericHandler.new(:one)
-    get("/") { "open" }
-    call_request_on_app(HTTP::Request.new("GET", "/")).body.should eq("typed generic one")
   end
 
   it "applies the rules a generic handler declares in a method" do

@@ -110,6 +110,11 @@ module Kemal
   # the request on. A handler that mixes such a module in has to define `call`
   # itself, or the one of its superclass does not run.
   #
+  # NOTE: On older Crystal, seen on 1.16 to 1.19 and not on 1.22, the `call` of a
+  # generic handler, such as `class RoleGuard(T) < Kemal::Handler`, does not run:
+  # every request passes it. Define `call` in a superclass that is not generic, or `use` a subclass that is
+  # not, as in `class AdminGuard < RoleGuard(Symbol)`.
+  #
   # To use, simply `include` it within your type.
   #
   # It is an implementation of `HTTP::Handler` and can be used anywhere that
