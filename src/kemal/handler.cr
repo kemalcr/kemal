@@ -25,9 +25,30 @@ module Kemal
     end
 
     @modules = [] of HandlerRules
+    # class_name => prefixes — grouped to avoid scanning other handlers' rules
+    @prefixes = {} of String => Array(Prefix)
 
-    # *tree* and *prefixes* are the class variables `only` and `exclude` add to.
-    def initialize(@class_name : String, @tree : Radix::Tree(String), @prefixes : Hash(String, Array(Prefix)), @superclass : HandlerRules? = nil)
+    def initialize(@class_name : String, @tree : Radix::Tree(String), @superclass : HandlerRules? = nil)
+    end
+
+    # Adds what `only` or `exclude`, the *kind*, declares in *class_name*.
+    def add(kind : String, class_name : String, paths, method : String) : Nil
+      method = method.upcase
+      # Set for an empty list as well, which declares that there are no rules.
+      prefixes = @prefixes[class_name] ||= [] of Prefix
+      paths.each do |path|
+        unless path.starts_with?('/') || path.starts_with?('*')
+          raise Exceptions::InvalidPathStartException.new(kind, path)
+        end
+
+        if path.ends_with?("/*")
+          # Keep the public method marker (`"*"` / `"GET"` / …) for prefix rules;
+          # only exact-route radix keys need the glob-safe sentinel.
+          prefixes << Prefix.new(method, path[0...-2])
+        else
+          @tree.add "#{class_name}/#{HandlerInterface.radix_method(method)}#{path}", "/#{method}#{path}"
+        end
+      end
     end
 
     # The rules of a module stand in for missing ones before those of the
@@ -48,14 +69,14 @@ module Kemal
       @superclass.try &.effective
     end
 
-    # *generics* are the names of the generic types among the class of the handler
-    # and its ancestors. Rules a generic class declares in its body are filed under
-    # `Guard(T)`, those it declares in a method under `Guard(String)`.
-    def match?(verb : String, path : String, generics : Tuple) : Bool
+    # Rules a generic class declares in its body are filed under `Guard(T)`, those
+    # it declares in a method under `Guard(String)`: *name* is that of the class of
+    # the handler, *ancestors* are those of the generic classes it inherits from.
+    def match?(verb : String, path : String, name : String, ancestors : Array(String)?) : Bool
       return true if match_name?(@class_name, verb, path)
+      return true if name != @class_name && @prefixes.has_key?(name) && match_name?(name, verb, path)
 
-      generics.each { |name| return true if match_name?(name, verb, path) }
-      false
+      ancestors.try(&.any? { |ancestor| @prefixes.has_key?(ancestor) && match_name?(ancestor, verb, path) }) || false
     end
 
     private def match_name?(name : String, verb : String, path : String) : Bool
@@ -110,17 +131,14 @@ module Kemal
     end
 
     # :nodoc:
-    # Every class has its own copy of the class variables, and starts with empty
-    # ones. Assigning them again in a class that has them crashes, so a class that
-    # gets the interface a second time, from a module it mixes in, is left alone.
+    # Assigning the class variables again in a class that has them crashes, so a
+    # class that gets the interface a second time, from a module it mixes in, is
+    # left alone.
     macro __setup_handler_rules
       {% id = @type.name(generic_args: false).gsub(/::/, "__") %}
       {% unless @type.constants.map(&.stringify).includes?("KEMAL_ONLY_RULES_#{id}") %}
         @@only_routes_tree = Radix::Tree(String).new
         @@exclude_routes_tree = Radix::Tree(String).new
-        # class_name => prefixes — grouped to avoid scanning other handlers' rules
-        @@only_path_prefixes = {} of String => Array(::Kemal::HandlerRules::Prefix)
-        @@exclude_path_prefixes = {} of String => Array(::Kemal::HandlerRules::Prefix)
 
         __declare_handler_rules
 
@@ -138,9 +156,9 @@ module Kemal
     end
 
     # :nodoc:
-    # Links the rules of the class to those of its superclass. A subclass used to
-    # go by its own class variables alone, so `class AdminAuth < Auth` had no rules
-    # and let every request past the `only` of `Auth`.
+    # Gives the class its rules, linked to those of its superclass. A subclass used
+    # to go by its own class variables alone, so `class AdminAuth < Auth` had no
+    # rules and let every request past the `only` of `Auth`.
     #
     # The constants carry the name of the class so that the one of the superclass
     # can be told from its own; the full path to the superclass would not do, a
@@ -151,14 +169,29 @@ module Kemal
       {% for kind in %w[only exclude] %}
         # :nodoc:
         KEMAL_{{ kind.upcase.id }}_RULES_{{ id }} = ::Kemal::HandlerRules.new(
-          {{ @type.stringify.gsub(/\*/, "") }}, @@{{ kind.id }}_routes_tree, @@{{ kind.id }}_path_prefixes,
+          {{ @type.stringify.gsub(/\*/, "") }}, @@{{ kind.id }}_routes_tree,
           {% if inherited %} KEMAL_{{ kind.upcase.id }}_RULES_{{ @type.superclass.name(generic_args: false).gsub(/::/, "__") }} {% end %}
         )
+
+        # :nodoc:
+        def self.__{{ kind.id }}_rules : ::Kemal::HandlerRules
+          KEMAL_{{ kind.upcase.id }}_RULES_{{ id }}
+        end
 
         private def __{{ kind.id }}_rules : ::Kemal::HandlerRules
           KEMAL_{{ kind.upcase.id }}_RULES_{{ id }}
         end
       {% end %}
+
+      # :nodoc:
+      # `Guard(String)`, not `Guard(T)`, in a generic class.
+      def self.__handler_rules_name : String
+        \{{ @type.stringify }}
+      end
+
+      private def __handler_rules_name : String
+        self.class.__handler_rules_name
+      end
     end
 
     # :nodoc:
@@ -189,7 +222,7 @@ module Kemal
     # Raises `Kemal::Exceptions::InvalidPathStartException` for a path that does not
     # start with `/`, which would match no request.
     macro only(paths, method = "GET")
-      ::Kemal::HandlerInterface.__add_handler_routes("only", {{ @type.stringify.gsub(/\*/, "") }}, {{ paths }}, {{ method }}, @@only_routes_tree, @@only_path_prefixes)
+      __add_handler_rules("only", {{ paths }}, {{ method }})
     end
 
     # Excludes the handler from the given paths, in the same form as for `only`.
@@ -202,29 +235,18 @@ module Kemal
     # exclude ["/assets/*"], "*"
     # ```
     macro exclude(paths, method = "GET")
-      ::Kemal::HandlerInterface.__add_handler_routes("exclude", {{ @type.stringify.gsub(/\*/, "") }}, {{ paths }}, {{ method }}, @@exclude_routes_tree, @@exclude_path_prefixes)
+      __add_handler_rules("exclude", {{ paths }}, {{ method }})
     end
 
     # :nodoc:
-    macro __add_handler_routes(kind, class_name, paths, method, tree, prefixes)
-      %class_name = {{ class_name }}
-      %method = ({{ method }}).upcase
-      %class_name_method = "#{%class_name}/#{::Kemal::HandlerInterface.radix_method(%method)}"
-      # Set for an empty list as well, which declares that there are no rules.
-      %prefixes = ({{ prefixes }}[%class_name] ||= [] of ::Kemal::HandlerRules::Prefix)
-      ({{ paths }}).each do |path|
-        unless path.starts_with?('/') || path.starts_with?('*')
-          raise ::Kemal::Exceptions::InvalidPathStartException.new({{ kind }}, path)
-        end
-
-        if path.ends_with?("/*")
-          # Keep the public method marker (`"*"` / `"GET"` / …) for prefix rules;
-          # only exact-route radix keys need the glob-safe sentinel.
-          %prefixes << ::Kemal::HandlerRules::Prefix.new(%method, path[0...-2])
-        else
-          {{ tree }}.add %class_name_method + path, '/' + %method + path
-        end
-      end
+    # In a method the rules are those of the class it runs for, which may be a
+    # subclass.
+    macro __add_handler_rules(kind, paths, method)
+      {% if @def %}
+        __{{ kind.id }}_rules.add({{ kind }}, __handler_rules_name, {{ paths }}, {{ method }})
+      {% else %}
+        KEMAL_{{ kind.upcase.id }}_RULES_{{ @type.name(generic_args: false).gsub(/::/, "__") }}.add({{ kind }}, {{ @type.stringify.gsub(/\*/, "") }}, {{ paths }}, {{ method }})
+      {% end %}
     end
 
     def call(context : HTTP::Server::Context)
@@ -249,7 +271,7 @@ module Kemal
     # end
     # ```
     def only_match?(env : HTTP::Server::Context)
-      matches_scoped_routes?(env, __only_rules, __generic_handler_names)
+      matches_scoped_routes?(env, __only_rules)
     end
 
     # Processes the path based on `exclude` paths which is a `Array(String)`.
@@ -270,10 +292,10 @@ module Kemal
     # end
     # ```
     def exclude_match?(env : HTTP::Server::Context)
-      matches_scoped_routes?(env, __exclude_rules, __generic_handler_names)
+      matches_scoped_routes?(env, __exclude_rules)
     end
 
-    private def matches_scoped_routes?(env : HTTP::Server::Context, declared : HandlerRules, generics : Tuple) : Bool
+    private def matches_scoped_routes?(env : HTTP::Server::Context, declared : HandlerRules) : Bool
       path = env.request.path
       method = env.request.method
 
@@ -287,7 +309,9 @@ module Kemal
 
       return false unless rules = declared.effective
 
-      return true if rules.match?(ALL_METHODS, path, generics) || rules.match?(method, path, generics)
+      name = __handler_rules_name
+      ancestors = __generic_ancestor_names
+      return true if rules.match?(ALL_METHODS, path, name, ancestors) || rules.match?(method, path, name, ancestors)
 
       # A `HEAD` request with no `HEAD` route of its own runs the `GET` handler, so
       # a rule scoped to `GET` has to match it too - scoping on the request method
@@ -295,13 +319,16 @@ module Kemal
       # behind. Rules scoped to `HEAD` keep matching, and verbs that carry their
       # own handler are untouched: a `POST` rule still ignores `HEAD`.
       route_method = env.effective_route_method
-      route_method != method && rules.match?(route_method, path, generics)
+      route_method != method && rules.match?(route_method, path, name, ancestors)
     end
 
-    # See `HandlerRules#match?`.
-    private def __generic_handler_names : Tuple
+    # See `HandlerRules#match?`. `nil` spares other handlers the allocation.
+    private def __generic_ancestor_names : Array(String)?
       {% begin %}
-        Tuple.new({{ ([@type] + @type.ancestors).reject(&.type_vars.empty?).map(&.stringify).splat }})
+        {% names = @type.ancestors.reject(&.type_vars.empty?).map(&.stringify) %}
+        {% unless names.empty? %}
+          {{ names }}
+        {% end %}
       {% end %}
     end
   end

@@ -217,6 +217,10 @@ class ConfiguredGuard(T) < Kemal::Handler
     only paths, method
   end
 
+  def self.protect(paths : Array(String))
+    only paths, "*"
+  end
+
   def call(env)
     return call_next(env) unless only_match?(env)
     env.response.print self.class.name
@@ -244,6 +248,12 @@ class ModuleOwnGuard
 end
 
 class ModuleOwnChildGuard < ModuleOwnGuard
+end
+
+class ConfiguredChildGuard < ConfiguredGuard(Float64)
+  def initialize
+    @role = 1.0
+  end
 end
 
 # A mixin without rules, which gives a class the interface once more.
@@ -647,6 +657,20 @@ describe "Handler" do
 
   it "applies the rules a generic handler declares in a method" do
     guarded(ConfiguredGuard.new(:admin, ["/admin", "/api/*"])).should eq(["GET /admin", "POST /admin", "GET /api/x", "POST /api/x", "POST /api/login"])
+  end
+
+  it "matches the rules a generic handler declares in a method" do
+    handler = ConfiguredGuard.new('a', ["/admin", "/api/*"])
+
+    matched = %w[/admin /api/x /other].select do |path|
+      handler.only_match?(HTTP::Server::Context.new(HTTP::Request.new("GET", path), HTTP::Server::Response.new(IO::Memory.new)))
+    end
+    matched.should eq(%w[/admin /api/x])
+  end
+
+  it "applies the rules a generic handler declares in a class method to a subclass" do
+    ConfiguredGuard(Float64).protect(["/admin"])
+    guarded(ConfiguredChildGuard.new).should eq(["GET /admin", "POST /admin"])
   end
 
   it "takes the method of a rule in any case" do
