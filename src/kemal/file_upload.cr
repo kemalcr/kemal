@@ -7,11 +7,17 @@ module Kemal
   # ```
   # upload = env.params.files["image"]
   # upload.open { |file| IO.copy(file, destination) }
-  # File.copy(upload.path, "public/uploads/#{upload.filename}")
+  # File.copy(upload.path, File.join("uploads", Random::Secure.hex(16)))
   # ```
+  #
+  # Choose the name to store it under yourself, as above. `filename` is whatever
+  # the client sent, `../../config/app.yml` included, so a path built from it can
+  # leave the upload directory and overwrite any file the app can write to.
   class FileUpload
     # Path of the temporary file holding the upload.
     getter path : String
+    # The file name the client sent, unchecked. Show or store it as text, never use
+    # it in a path.
     getter filename : String?
     getter headers : HTTP::Headers
     getter creation_time : Time?

@@ -212,6 +212,11 @@ end
 #
 # But NOT for:
 # - `/`, `/apiv2`, `/other`
+#
+# `/api/` and `/api/*` mean the same as `/api`. A path that does not start with
+# `/` or contains a `:param` or a `*glob` raises
+# `Kemal::Exceptions::InvalidPathPrefixException`. To cover a path with a `:param`,
+# use a `before_*` filter.
 def use(path : String, handler : HTTP::Handler)
   Kemal.config.add_handler(Kemal::PathHandler.new(path, handler))
 end

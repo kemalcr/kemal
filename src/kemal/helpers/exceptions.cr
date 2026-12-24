@@ -6,6 +6,15 @@ module Kemal::Exceptions
     end
   end
 
+  # Raised by `use` for a path that is no literal prefix of a request path, which
+  # would leave the handler out of the requests it is meant for.
+  class InvalidPathPrefixException < Exception
+    def initialize(path : String)
+      super "use #{path.inspect} cannot scope its handler: the path has to start with '/' and is compared " \
+            "literally, so it takes no ':param' and no '*glob' other than a trailing \"/*\""
+    end
+  end
+
   # Raised when no route matches the request.
   #
   # The message is the bare status reason, as with `MethodNotAllowed`: an
