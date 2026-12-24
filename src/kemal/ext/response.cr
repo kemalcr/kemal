@@ -6,6 +6,39 @@ class HTTP::Server::Response
     wrote_headers?
   end
 
+  # Whether the response has been closed, also when middleware wrapped its
+  # output. The stdlib asks the outermost output only, and its compression
+  # wrapper never says that it is closed: with `gzip true`, a request a filter
+  # had refused with `halt` or `redirect` still ran the filters after it and its
+  # route - the client saw the `401`, the route's side effects happened anyway.
+  def closed? : Bool
+    previous_def || @original_output.closed?
+  end
+
+  @answered = false
+
+  # :nodoc:
+  # Whether a handler has ended the response with `close`, as `halt` and
+  # `redirect` do, so that nothing after it may serve the request. `closed?` does
+  # not tell while middleware holds the output back: kemal-cache captures it in an
+  # `IO` that ignores `close` and sends it once the rest of the chain is done, so
+  # a refused request still ran its route, whose body went out after the refusal.
+  def answered? : Bool
+    @answered || closed?
+  end
+
+  # Closes the response, writing headers and body if that has not happened yet.
+  def close : Nil
+    @answered = true
+    previous_def
+  end
+
+  # :nodoc:
+  def reset : Nil
+    @answered = false
+    previous_def
+  end
+
   # Drops whatever body has been written but not yet sent, so that an error page
   # replaces it instead of following it. A body is buffered until the headers go
   # out, so this is possible exactly while `headers_sent?` is false; once they

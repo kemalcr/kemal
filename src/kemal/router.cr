@@ -273,25 +273,31 @@ module Kemal
     # whose path differs from the route's spelling: `before "/users/:id"` and a
     # `get "/users/me"`, `before "/users/admin"` and a `get "/users/:id"`, a
     # named glob, a trailing slash - each a guard that silently did not run.
+    #
+    # The match is the radix one that serves the routes: `:param` and `*glob`
+    # mean what they mean in a route path. A regex built from the filter path
+    # read them more narrowly, so a guard did not run for requests its route
+    # served: `/users//posts` for `/users/:id`, `/@alice` for `/@:name`,
+    # `/files` for `/files/*rest`.
+    #
+    # The `/*` that takes in the paths below is added to every scope. A glob in
+    # the scope matches the rest of the path before it gets there, and a `*` is
+    # not always a glob: `:path*` is a param called "path*".
     private def filter_block(prefix : String, filter : FilterDefinition) : Kemal::FilterHandler::FilterBlock
       return Kemal::FilterHandler::FilterBlock.new(&filter.handler) if WILDCARD_FILTER_PATHS.includes?(filter.path)
 
-      pattern = filter_pattern(join_paths(prefix, filter.path.rchop("/*")))
-      Kemal::FilterHandler::FilterBlock.new do |env|
-        filter.handler.call(env) if pattern.matches?(env.request.path)
-      end
-    end
-
-    # `:param` matches one segment and `*glob` the rest, as in a route path.
-    private def filter_pattern(scope : String) : Regex
-      source = scope.chomp('/').split('/').join('/') do |segment|
-        case segment[0]?
-        when ':' then "[^/]+"
-        when '*' then ".*"
-        else          Regex.escape(segment)
+      scope = join_paths(prefix, filter.path.rchop("/*")).chomp('/')
+      unless scope.includes?(':') || scope.includes?('*')
+        return Kemal::FilterHandler::FilterBlock.new do |env|
+          filter.handler.call(env) if Utils.matches_path_prefix?(scope, env.request.path)
         end
       end
-      Regex.new("\\A#{source}(?:/.*)?\\z")
+
+      tree = Radix::Tree(Bool).new
+      tree.add "#{scope}/*", true
+      Kemal::FilterHandler::FilterBlock.new do |env|
+        filter.handler.call(env) if tree.find(env.request.path).found?
+      end
     end
 
     private def add_route(method : String, path : String, &block : HTTP::Server::Context -> _)

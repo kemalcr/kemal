@@ -727,6 +727,65 @@ describe "Kemal::Router" do
       call_request_on_app(HTTP::Request.new("GET", "/api/teams/42")).body.should eq("team")
     end
 
+    # A route's params match an empty segment and part of a segment, and its glob
+    # matches nothing at all, so the filter on the same path has to as well.
+    it "guards every request the route on the filter's path serves" do
+      router = Kemal::Router.new
+      {"/users/:id", "/@:name", "/files/*rest", "/img-*rest"}.each do |path|
+        router.before(path) { |env| halt env, status_code: 401 }
+      end
+      router.get "/users/:id/posts" { "secret" }
+      router.get "/@:name" { "secret" }
+      router.get "/files/*rest" { "secret" }
+      router.get "/img-*rest" { "secret" }
+      router.get "/open/@:name" { "open" }
+
+      mount "/orgs/:org", router
+
+      {"/orgs/a/users/5/posts", "/orgs/a/users//posts", "/orgs//users/5/posts", "/orgs/a/@alice", "/orgs/a/@alice/",
+       "/orgs/a/files", "/orgs/a/files/", "/orgs/a/files/x/y", "/orgs/a/img-1"}.each do |path|
+        {path, call_request_on_app(HTTP::Request.new("GET", path)).status_code}.should eq({path, 401})
+      end
+      call_request_on_app(HTTP::Request.new("GET", "/orgs/a/open/@alice")).body.should eq("open")
+    end
+
+    # `:org*` is a param called "org*", not a glob.
+    it "guards the paths below a param with a * in its name" do
+      router = Kemal::Router.new
+      router.before("/docs/:path*") { |env| halt env, status_code: 401 }
+      router.get "/docs/:id/raw" { "secret" }
+      mount "/a/:org*", router
+
+      call_request_on_app(HTTP::Request.new("GET", "/a/acme/docs/5/raw")).status_code.should eq(401)
+    end
+
+    it "matches a filter path where a route on it or below it does" do
+      filter_paths = ["/", "/admin", "/admin/", "/admin/*", "/users/:id", "/users/:id/posts", "/@:name", "/docs/:path*", "/a//b", "/files/*path"]
+      request_paths = ["/", "/admin", "/admin/", "/admin/x", "/adminx", "/users", "/users/", "/users/5", "/users/5/",
+                       "/users/5/posts", "/users/5/posts/1", "/users//posts", "/users//", "/@", "/@bob", "/@bob/x", "/a//b", "/a/b",
+                       "/files", "/files/", "/files/x/y", "/docs/x", "/docs/x/y"]
+
+      filter_paths.each_with_index do |filter_path, index|
+        ran = false
+        router = Kemal::Router.new
+        router.before(filter_path) { ran = true }
+        router.get "/*any" { "" }
+        mount "/r#{index}", router
+        filters = Kemal::RouteHandler::INSTANCE.lookup_route("GET", "/r#{index}/any").payload.filters.should_not be_nil
+
+        routes = Kemal::RouteHandler.new
+        routes.add_route("GET", "/r#{index}#{filter_path.rchop("/*").chomp('/')}/*") { "" }
+
+        request_paths.each do |request_path|
+          ran = false
+          request = HTTP::Request.new("GET", "/r#{index}#{request_path}")
+          context = HTTP::Server::Context.new(request, HTTP::Server::Response.new(IO::Memory.new))
+          filters["before/ALL"].each &.call(context)
+          {filter_path, request_path, ran}.should eq({filter_path, request_path, routes.lookup_route("GET", request.path).found?})
+        end
+      end
+    end
+
     it "runs router before filters for a method the router does not serve on the path" do
       router = Kemal::Router.new
       router.before do |env|
