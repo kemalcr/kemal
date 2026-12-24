@@ -6,6 +6,15 @@ class HTTP::Server::Response
     wrote_headers?
   end
 
+  # Whether the response has been closed, also when middleware wrapped its
+  # output. The stdlib asks the outermost output only, and its compression
+  # wrapper never says that it is closed: with `gzip true`, a request a filter
+  # had refused with `halt` or `redirect` still ran the filters after it and its
+  # route - the client saw the `401`, the route's side effects happened anyway.
+  def closed? : Bool
+    previous_def || @original_output.closed?
+  end
+
   # Drops whatever body has been written but not yet sent, so that an error page
   # replaces it instead of following it. A body is buffered until the headers go
   # out, so this is possible exactly while `headers_sent?` is false; once they

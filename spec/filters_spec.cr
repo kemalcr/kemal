@@ -512,6 +512,38 @@ describe "Kemal::FilterHandler" do
       calls.should eq(["guard", "after get", "after all"])
     end
 
+    # The stdlib's compression wrapper on the response output does not say when the
+    # response under it is closed, so a refused request still ran its route.
+    {Kemal::CompressHandler, HTTP::CompressHandler}.each do |compress_handler|
+      it "keeps a refused request from its route under #{compress_handler}" do
+        calls = [] of String
+        use compress_handler.new
+        before_all "/halt" { |env| halt env, status_code: 401, response: "auth required" }
+        before_all "/redirect", &.redirect("/login")
+        before_all "/*" { calls << "global" }
+        before_all "/halt" { calls << "later filter" }
+        router = Kemal::Router.new
+        router.before { |env| halt env, status_code: 401, response: "auth required" }
+        router.get "/x" { calls << "handler"; "SECRET" }
+        router.post "/x" { calls << "handler"; "SECRET" }
+        mount "/router", router
+        {"/halt", "/redirect"}.each do |path|
+          get(path) { calls << "handler"; "SECRET" }
+          post(path) { calls << "handler"; "SECRET" }
+        end
+
+        {"/halt" => 401, "/redirect" => 302, "/router/x" => 401}.each do |path, status|
+          %w[GET HEAD POST].each do |method|
+            %w[identity gzip deflate].each do |coding|
+              calls.clear
+              response = call_request_on_app(HTTP::Request.new(method, path, HTTP::Headers{"Accept-Encoding" => coding}))
+              {path, method, coding, response.status_code, calls}.should eq({path, method, coding, status, ["global"]})
+            end
+          end
+        end
+      end
+    end
+
     it "runs no path filter after a global filter that halts" do
       ran = false
       before_all { |env| halt env, status_code: 401, response: "auth required" }
