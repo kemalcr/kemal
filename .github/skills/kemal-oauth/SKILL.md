@@ -48,10 +48,12 @@ This skill provides expert guidance on integrating OAuth2 authentication (e.g., 
   state = Random::Secure.random_bytes(16).hexstring
   env.session.string("oauth_state", state)
 
-  # In callback:
+  # In callback (both have to be present: a callback without a state in a session
+  # without one compares nil with nil):
+  state = env.params.query["state"]?
   stored = env.session.string?("oauth_state")
   env.session.delete_string("oauth_state")
-  halt env.status(:forbidden) unless state == stored
+  halt env.status(:forbidden) unless state && stored && state == stored
   ```
 
 - **Exchanging Code:** Use `HTTP::Client` to exchange the authorization code for an access token. Always set `Accept`, `Content-Type`, and `User-Agent` headers:
