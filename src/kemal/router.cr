@@ -279,6 +279,10 @@ module Kemal
     # read them more narrowly, so a guard did not run for requests its route
     # served: `/users//posts` for `/users/:id`, `/@alice` for `/@:name`,
     # `/files` for `/files/*rest`.
+    #
+    # The `/*` that takes in the paths below is added to every scope. A glob in
+    # the scope matches the rest of the path before it gets there, and a `*` is
+    # not always a glob: `:path*` is a param called "path*".
     private def filter_block(prefix : String, filter : FilterDefinition) : Kemal::FilterHandler::FilterBlock
       return Kemal::FilterHandler::FilterBlock.new(&filter.handler) if WILDCARD_FILTER_PATHS.includes?(filter.path)
 
@@ -289,10 +293,8 @@ module Kemal
         end
       end
 
-      # A glob already takes in everything below it.
-      scope = "#{scope}/*" unless scope.includes?('*')
       tree = Radix::Tree(Bool).new
-      tree.add scope, true
+      tree.add "#{scope}/*", true
       Kemal::FilterHandler::FilterBlock.new do |env|
         filter.handler.call(env) if tree.find(env.request.path).found?
       end

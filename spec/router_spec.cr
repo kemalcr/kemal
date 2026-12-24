@@ -749,11 +749,21 @@ describe "Kemal::Router" do
       call_request_on_app(HTTP::Request.new("GET", "/orgs/a/open/@alice")).body.should eq("open")
     end
 
+    # `:org*` is a param called "org*", not a glob.
+    it "guards the paths below a param with a * in its name" do
+      router = Kemal::Router.new
+      router.before("/docs/:path*") { |env| halt env, status_code: 401 }
+      router.get "/docs/:id/raw" { "secret" }
+      mount "/a/:org*", router
+
+      call_request_on_app(HTTP::Request.new("GET", "/a/acme/docs/5/raw")).status_code.should eq(401)
+    end
+
     it "matches a filter path where a route on it or below it does" do
-      filter_paths = ["/", "/admin", "/admin/", "/admin/*", "/users/:id", "/users/:id/posts", "/@:name", "/a//b", "/files/*path"]
+      filter_paths = ["/", "/admin", "/admin/", "/admin/*", "/users/:id", "/users/:id/posts", "/@:name", "/docs/:path*", "/a//b", "/files/*path"]
       request_paths = ["/", "/admin", "/admin/", "/admin/x", "/adminx", "/users", "/users/", "/users/5", "/users/5/",
                        "/users/5/posts", "/users/5/posts/1", "/users//posts", "/users//", "/@", "/@bob", "/@bob/x", "/a//b", "/a/b",
-                       "/files", "/files/", "/files/x/y"]
+                       "/files", "/files/", "/files/x/y", "/docs/x", "/docs/x/y"]
 
       filter_paths.each_with_index do |filter_path, index|
         ran = false
@@ -764,7 +774,7 @@ describe "Kemal::Router" do
         filters = Kemal::RouteHandler::INSTANCE.lookup_route("GET", "/r#{index}/any").payload.filters.should_not be_nil
 
         routes = Kemal::RouteHandler.new
-        routes.add_route("GET", "/r#{index}#{filter_path.includes?('*') ? filter_path : "#{filter_path.chomp('/')}/*"}") { "" }
+        routes.add_route("GET", "/r#{index}#{filter_path.rchop("/*").chomp('/')}/*") { "" }
 
         request_paths.each do |request_path|
           ran = false
