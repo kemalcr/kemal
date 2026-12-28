@@ -75,9 +75,12 @@ module Kemal
     end
 
     # Yields each SSE line. Normalizes CR/CRLF only when needed to avoid an extra alloc.
+    # Splitting rather than `each_line` keeps a trailing empty line, so `send("")`
+    # still emits a `data:` field (without one the client never dispatches the
+    # event) and `send("a\n")` keeps its trailing newline in the data.
     private def each_sse_line(value : String, & : String ->) : Nil
       value = value.gsub(SSE_LINE_BREAK, "\n") if value.includes?('\r')
-      value.each_line(chomp: true) { |line| yield line }
+      value.split('\n') { |line| yield line }
     end
 
     private def setup_headers
