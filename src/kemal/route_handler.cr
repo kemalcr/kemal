@@ -48,10 +48,14 @@ module Kemal
         return
       end
 
-      # Evict before adding to avoid unnecessary hash resize
-      evict_if_at_capacity
-
-      node = Node(K, V).new(key, value)
+      # A full cache can reuse the detached tail for the incoming entry.
+      if @map.size >= @capacity && (node = @tail)
+        delete(node.key)
+        node.key = key
+        node.value = value
+      else
+        node = Node(K, V).new(key, value)
+      end
       @map[key] = node
       insert_front(node)
     end
@@ -99,24 +103,6 @@ module Kemal
       end
 
       insert_front(node)
-    end
-
-    private def evict_if_at_capacity
-      return if @map.size < @capacity
-
-      if lru = @tail
-        # unlink tail
-        prev = lru.prev
-        if prev
-          prev.next = nil
-          @tail = prev
-        else
-          # only one element
-          @head = nil
-          @tail = nil
-        end
-        @map.delete(lru.key)
-      end
     end
   end
 

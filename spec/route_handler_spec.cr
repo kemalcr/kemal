@@ -416,6 +416,31 @@ describe "Kemal::RouteHandler" do
   end
 
   context "LRU cache" do
+    it "keeps recency and values intact across eviction, deletion and replacement" do
+      cache = Kemal::LRUCache(String, Int32).new(2)
+      cache.put("a", 1)
+      cache.put("b", 2)
+      cache.get("a").should eq(1)
+      cache.put("c", 3)
+      cache.get("b").should be_nil
+      cache.put("a", 4)
+      cache.put("d", 5)
+      cache.get("c").should be_nil
+      cache.delete("d")
+      cache.get("a").should eq(4)
+      cache.size.should eq(1)
+    end
+
+    it "replaces a single-entry cache without retaining the previous key" do
+      cache = Kemal::LRUCache(Int32, String).new(1)
+      10.times do |i|
+        cache.put(i, i.to_s)
+        cache.get(i - 1).should be_nil
+        cache.get(i).should eq(i.to_s)
+        cache.size.should eq(1)
+      end
+    end
+
     it "evicts least recently used entries instead of clearing entirely" do
       # Use a small capacity to make the test fast and deterministic
       small_capacity = 8
