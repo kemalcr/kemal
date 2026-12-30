@@ -262,6 +262,38 @@ describe "PathHandler" do
       end
     end
 
+    describe "path spelling" do
+      {"/api/", "/api//", "/api/*", "/api/*/"}.each do |prefix|
+        it "guards the same paths under #{prefix.inspect} as under \"/api\"" do
+          use prefix, BlockingHandler.new
+          get("/*path") { "open" }
+
+          statuses = {"/api", "/api/", "/api/users", "/api/users/1", "/apiv2", "/"}.map do |path|
+            call_request_on_app(HTTP::Request.new("GET", path)).status_code
+          end
+          statuses.should eq({401, 401, 401, 401, 200, 200})
+        end
+      end
+
+      it "guards every path under \"/*\"" do
+        use "/*", BlockingHandler.new
+        get("/*path") { "open" }
+
+        {"/", "/api", "/api/users"}.each do |path|
+          call_request_on_app(HTTP::Request.new("GET", path)).status_code.should eq(401)
+        end
+      end
+
+      # Each of these used to be taken as it is and left the handler out.
+      {"api", "api/*", "*", "/users/:id", "/users/:id/*", "/@:name", "/files/*rest", "/files*", "/a/*/b"}.each do |prefix|
+        it "refuses #{prefix.inspect}" do
+          error = expect_raises(Kemal::Exceptions::InvalidPathPrefixException) { use prefix, BlockingHandler.new }
+          error.message.to_s.should contain(prefix.inspect)
+          expect_raises(Kemal::Exceptions::InvalidPathPrefixException) { use prefix, [BlockingHandler.new] }
+        end
+      end
+    end
+
     describe "linking" do
       it "links the wrapped handler to the chain once, when the chain is built" do
         wrapped = TestHeaderHandler.new("X-Api", "yes")
