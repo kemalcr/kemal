@@ -41,7 +41,40 @@ module Kemal
     # radix still matches. A request path that does not start with it cannot
     # match, and is turned away without `Radix::Tree#find`, which allocates a
     # result and a params hash on every call.
-    @path_filters : Hash(String, Array({String, Radix::Tree(Array(FilterBlock))}))
+    @path_filters = Hash(String, Array(PathFilter)).new
+
+    private class PathFilter
+      getter blocks : Array(FilterBlock)
+      @literal : String
+      @prefix : String
+      @terminal_param : Bool
+
+      def initialize(key : String, @blocks : Array(FilterBlock))
+        @tree = Radix::Tree(Bool).new
+        @tree.add key, true
+        marker = key.byte_index(/[:*]/) || key.bytesize
+        @literal = key.byte_slice(0, marker)
+        @prefix = @literal.rchop('/')
+        @terminal_param = @tree.root.named? && !key.byte_index('/', marker)
+      end
+
+      def matches?(key : String) : Bool
+        return false unless key.starts_with?(@prefix)
+
+        # A single-key tree has no competing routes. Only the match matters,
+        # so skip building unused Radix params for these unambiguous hits.
+        return true if key == @tree.root.key
+        if key.starts_with?(@literal)
+          return true if @tree.root.glob?
+          if @terminal_param && key.bytesize > @literal.bytesize
+            return true unless key.byte_index('/', @literal.bytesize)
+          end
+        end
+
+        # Leave empty segments, trailing slashes and compound patterns to Radix.
+        @tree.find(key).found?
+      end
+    end
 
     # Path filters no longer enter this tree - it would refuse some
     # combinations of them (`Radix::Tree::SharedKeyError`) that the per-path
@@ -54,7 +87,7 @@ module Kemal
       @tree = tree
       @exact_filters = Hash(String, Array(FilterBlock)).new
       @global_filters = Hash(String, Array(FilterBlock)).new
-      @path_filters = Hash(String, Array({String, Radix::Tree(Array(FilterBlock))})).new
+      @path_filters = Hash(String, Array(PathFilter)).new
       @router_filters = false
     end
 
@@ -63,7 +96,6 @@ module Kemal
       @tree = Radix::Tree(Array(FilterBlock)).new
       @exact_filters = Hash(String, Array(FilterBlock)).new
       @global_filters = Hash(String, Array(FilterBlock)).new
-      @path_filters = Hash(String, Array({String, Radix::Tree(Array(FilterBlock))})).new
       @router_filters = false
       Kemal.config.add_filter_handler(self)
     end
@@ -159,10 +191,7 @@ module Kemal
         filters << filter
       else
         filters = [filter]
-        path_tree = Radix::Tree(Array(FilterBlock)).new
-        path_tree.add key, filters
-        prefix = key[0, key.index(/[:*]/) || key.size].rchop('/')
-        (@path_filters[filter_key] ||= [] of {String, Radix::Tree(Array(FilterBlock))}) << {prefix, path_tree}
+        (@path_filters[filter_key] ||= [] of PathFilter) << PathFilter.new(key, filters)
         @exact_filters[key] = filters
       end
     end
@@ -237,13 +266,10 @@ module Kemal
       if path_trees = @path_filters[key]?
         radix_key = radix_path(key, path)
         ran = nil
-        path_trees.each do |prefix, path_tree|
-          next unless radix_key.starts_with?(prefix)
+        path_trees.each do |filter|
+          next unless filter.matches?(radix_key)
 
-          lookup = path_tree.find(radix_key)
-          next unless lookup.found?
-
-          lookup.payload.each do |block|
+          filter.blocks.each do |block|
             return if halted?(type, context)
             # A block registered for several paths at once - `before_all
             # ["/admin", "/admin/*"]` - runs once, however many of them match.

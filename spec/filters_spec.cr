@@ -463,9 +463,13 @@ describe "Kemal::FilterHandler" do
     end
 
     it "matches each filter path exactly where radix does on its own" do
-      filter_paths = ["/", "/admin", "/admin/", "/admin/*", "/users/:id", "/users/:id/posts", "/a//b", "/files/*path"]
+      filter_paths = ["/", "/admin", "/admin/", "/admin/*", "/users/:id", "/users/:id/posts", "/a//b", "/files/*path",
+                      "/@:name", "/items:action", "/users/:id/", "/city/:name", "/v1/*rest/end"]
       request_paths = ["/", "/admin", "/admin/", "/admin/x", "/adminx", "/users", "/users/", "/users/5",
-                       "/users/5/", "/users/5/posts", "/a//b", "/a/b", "/files", "/files/x/y"]
+                       "/users/5/", "/users/5/posts", "/a//b", "/a/b", "/files", "/files/x/y",
+                       "/filesx", "/files/", "/users//", "/users//posts", "/users/%2F", "/users/:id",
+                       "/@", "/@kim", "/@kim/posts", "/items", "/items:purge", "/itemsets", "/items/a",
+                       "/city/%ED%95%9C%EA%B8%80", "/city/", "/v1", "/v1/", "/v1/nested/path", "/v1x"]
 
       filter_paths.each do |filter_path|
         radix = Radix::Tree(Bool).new
