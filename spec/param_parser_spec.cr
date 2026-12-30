@@ -627,13 +627,32 @@ describe "ParamParser" do
 
   context "all_files" do
     it "shares one multipart parse between grouped uploads, single uploads and fields" do
-      parser = Kemal::ParamParser.new(multipart_request(multipart_files_body(%w[docs[] photo docs[]])))
+      body = <<-MULTIPART
+        --AaB03x\r
+        Content-Disposition: form-data; name="docs[]"; filename="f0.txt"\r
+        \r
+        first\r
+        --AaB03x\r
+        Content-Disposition: form-data; name="title"\r
+        \r
+        example\r
+        --AaB03x\r
+        Content-Disposition: form-data; name="photo"; filename="f1.txt"\r
+        \r
+        photo\r
+        --AaB03x\r
+        Content-Disposition: form-data; name="docs[]"; filename="f2.txt"\r
+        \r
+        last\r
+        --AaB03x--\r
+        MULTIPART
+      parser = Kemal::ParamParser.new(multipart_request(body))
 
       docs = parser.all_files["docs[]"]
       docs.map(&.filename).should eq(%w[f0.txt f2.txt])
       photo = parser.files["photo"]
       photo.filename.should eq("f1.txt")
-      parser.body.empty?.should be_true
+      parser.body["title"].should eq("example")
       parser.all_files["docs[]"].should be(docs)
       parser.cleanup_temporary_files
       (docs + [photo]).each { |upload| File.exists?(upload.path).should be_false }

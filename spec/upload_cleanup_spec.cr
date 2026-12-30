@@ -200,6 +200,19 @@ describe "uploaded temporary file cleanup" do
     spooled_tempfiles_left_on_disk.should be_empty
   end
 
+  it "cleans up both kinds of uploads when parsing fields fails partway through" do
+    Kemal.config.max_file_uploads = 2
+    post "/upload" do |env|
+      env.params.body
+      "Uploaded"
+    end
+
+    response = call_request_on_app(uploads_request("/upload", %w[docs[] photo extra]))
+    response.status_code.should eq(413)
+    SPOOLED_TEMPFILE_PATHS.size.should eq(2)
+    spooled_tempfiles_left_on_disk.should be_empty
+  end
+
   it "removes the temporary file of an upload a later part with the same name replaced" do
     post "/upload" do |env|
       env.params.files["file"].filename.to_s
