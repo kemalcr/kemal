@@ -18,7 +18,7 @@ module Kemal
       end
     end
 
-    @capacity : Int32
+    getter capacity : Int32
     @map : Hash(K, Node(K, V))
     @head : Node(K, V)? # most-recent
     @tail : Node(K, V)? # least-recent
@@ -117,7 +117,11 @@ module Kemal
 
     # Setter is synchronized for thread-safety when specs reset the cache.
     def cached_routes=(cache : LRUCache(String, Radix::Result(Route)))
-      @cache_mutex.synchronize { @cached_routes = cache }
+      @cache_mutex.synchronize do
+        @cached_routes = cache
+        @admissions = ADMISSION_BURST
+        @recent_misses = Set(UInt64).new
+      end
     end
 
     # Rebuilds the verb index `allowed_methods` probes with, so a tree handed
@@ -169,7 +173,35 @@ module Kemal
       end
     end
 
-    # Looks up the route from the Radix::Tree for the first time and caches to improve performance.
+    # Give a cold cache room for a burst of requests. Each reused parameterized
+    # path earns one more first-use insertion. A stream of unique IDs eventually
+    # stores only hashes, leaving the LRU and frequently used routes intact.
+    private ADMISSION_BURST = 64
+    @admissions = ADMISSION_BURST
+    @recent_misses = Set(UInt64).new
+
+    # Called under @cache_mutex. The hash only decides whether to insert the
+    # freshly resolved result. A hit always requires the complete method/path.
+    private def admit_route?(key : String, route : Radix::Result(Route)) : Bool
+      return true if route.params.empty? || @cached_routes.capacity <= ADMISSION_BURST
+
+      if @admissions > 0
+        @admissions -= 1
+        return true
+      end
+
+      hash = key.hash
+      if @recent_misses.includes?(hash)
+        @admissions = 1
+        return true
+      end
+
+      @recent_misses.clear if @recent_misses.size >= @cached_routes.capacity
+      @recent_misses << hash
+      false
+    end
+
+    # Look up a route in the LRU or resolve it through Radix.
     # Cache access is synchronized so multiple fibers can call this concurrently.
     #
     # A method and path that cannot both be believed - see `Utils.routable?` - resolve
@@ -181,6 +213,7 @@ module Kemal
 
       @cache_mutex.synchronize do
         if cached_route = @cached_routes.get(lookup_path)
+          @admissions += 1 if @admissions < ADMISSION_BURST && !cached_route.params.empty?
           return cached_route
         end
       end
@@ -189,17 +222,15 @@ module Kemal
 
       if verb == "HEAD" && !route.found?
         # On HEAD requests, implicitly fallback to running the GET handler.
-        get_lookup_path = radix_path("GET", path)
-        get_route = @routes.find(get_lookup_path)
-        # Cache the HEAD->GET fallback result using the original HEAD lookup_path
-        if get_route.found?
-          @cache_mutex.synchronize { @cached_routes.put(lookup_path, get_route) }
-        end
-        route = get_route
-      elsif route.found?
-        @cache_mutex.synchronize { @cached_routes.put(lookup_path, route) }
+        # Keep the original HEAD key for the cache.
+        route = @routes.find(radix_path("GET", path))
       end
 
+      if route.found?
+        @cache_mutex.synchronize do
+          @cached_routes.put(lookup_path, route) if admit_route?(lookup_path, route)
+        end
+      end
       route
     end
 

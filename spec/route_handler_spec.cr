@@ -568,6 +568,78 @@ describe "Kemal::RouteHandler" do
       Kemal::RouteHandler::INSTANCE.cached_routes.size.should eq large_capacity
     end
 
+    it "retains hot routes across a stream of one-off IDs and caches reused IDs" do
+      handler = Kemal::RouteHandler.new
+      handler.add_route("GET", "/items/:id") { "item" }
+      handler.add_route("GET", "/health") { "ok" }
+      hot = handler.lookup_route("GET", "/items/hot")
+      health = handler.lookup_route("GET", "/health")
+
+      3000.times do |i|
+        result = handler.lookup_route("GET", "/items/#{i}")
+        result.params["id"].should eq(i.to_s)
+        handler.lookup_route("GET", "/health").should be(health) if i % 16 == 0
+      end
+
+      handler.cached_routes.size.should be < handler.cached_routes.capacity
+      handler.cached_routes.get("/GET/items/hot").should be(hot)
+      handler.cached_routes.get("/GET/items/2999").should be_nil
+      reused = handler.lookup_route("GET", "/items/2999")
+      reused.params["id"].should eq("2999")
+      handler.lookup_route("GET", "/items/2999").should be(reused)
+    end
+
+    it "warms a working set larger than the initial burst and resets with the cache" do
+      handler = Kemal::RouteHandler.new
+      handler.add_route("GET", "/items/:id") { "item" }
+      handler.cached_routes = Kemal::LRUCache(String, Radix::Result(Kemal::Route)).new(256)
+      2.times do
+        256.times { |i| handler.lookup_route("GET", "/items/#{i}") }
+      end
+      handler.cached_routes.size.should eq(256)
+
+      500.times { |i| handler.lookup_route("GET", "/items/new-#{i}") }
+      handler.cached_routes = Kemal::LRUCache(String, Radix::Result(Kemal::Route)).new(256)
+      handler.lookup_route("GET", "/items/new")
+      handler.cached_routes.size.should eq(1)
+    end
+
+    it "keeps HEAD fallback, GET and POST keys separate after a burst of misses" do
+      handler = Kemal::RouteHandler.new
+      handler.add_route("GET", "/items/:id") { "get" }
+      handler.add_route("POST", "/items/:id") { "post" }
+      200.times { |i| handler.lookup_route("GET", "/items/#{i}") }
+
+      3.times do
+        %w[HEAD POST GET].each do |verb|
+          result = handler.lookup_route(verb, "/items/a%2Fb")
+          result.payload.method.should eq(verb == "HEAD" ? "GET" : verb)
+          result.params.should eq({"id" => "a%2Fb"})
+        end
+      end
+      %w[HEAD POST GET].each do |verb|
+        handler.cached_routes.get("/#{verb}/items/a%2Fb").should_not be_nil
+      end
+    end
+
+    it "isolates parameter values across concurrent hits and misses" do
+      handler = Kemal::RouteHandler.new
+      handler.add_route("GET", "/items/:id") { "item" }
+      handler.cached_routes = Kemal::LRUCache(String, Radix::Result(Kemal::Route)).new(128)
+      results = Channel(Bool).new
+
+      8.times do |worker|
+        spawn do
+          results.send(500.times.all? do |i|
+            id = i % 5 == 0 ? "shared" : "#{worker}-#{i}"
+            handler.lookup_route("GET", "/items/#{id}").params["id"]? == id
+          end)
+        end
+      end
+      8.times { results.receive.should be_true }
+      handler.cached_routes.size.should be <= 128
+    end
+
     it "handles concurrent lookups safely" do
       Kemal::RouteHandler::INSTANCE.cached_routes = Kemal::LRUCache(String, Radix::Result(Kemal::Route)).new(256)
 
