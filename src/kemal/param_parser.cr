@@ -271,7 +271,7 @@ module Kemal
       end
 
       String.build do |str|
-        bytes_read = IO.copy(io, str, limit + 1)
+        bytes_read = IO.copy(io, str, limit.to_i64 + 1)
         if bytes_read > limit
           raise Exceptions::PayloadTooLarge.new
         end

@@ -306,6 +306,17 @@ describe "ParamParser" do
       input.gets_to_end.should eq("next")
     end
 
+    it "accepts the maximum Int32 limit for buffered and partially buffered bodies" do
+      Kemal.config.max_request_body_size = Int32::MAX
+      [IO::Memory.new("abcdefnext"), PartialPeekBody.new("abcdefnext")].each do |input|
+        body = IO::Sized.new(input, 6)
+        parser = Kemal::ParamParser.new(HTTP::Request.new("POST", "/", body: body))
+
+        parser.raw_body.should eq("abcdef")
+        input.gets_to_end.should eq("next")
+      end
+    end
+
     it "applies the body limit even when all bytes are buffered" do
       Kemal.config.max_request_body_size = 5
       body = IO::Sized.new(IO::Memory.new("abcdef"), 6)
