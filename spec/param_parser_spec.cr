@@ -1,5 +1,12 @@
 require "./spec_helper"
 
+private class PartialPeekBody < IO::Memory
+  def peek : Bytes
+    bytes = super
+    bytes.empty? ? bytes : bytes[0, 1]
+  end
+end
+
 def multipart_request(body : String, boundary = "AaB03x")
   headers = HTTP::Headers{
     "Content-Type"      => "multipart/form-data; boundary=#{boundary}",
@@ -26,6 +33,21 @@ def multipart_files_body(names : Enumerable(String), boundary = "AaB03x")
 end
 
 describe "ParamParser" do
+  it "retains edits to each parameter collection across repeated reads" do
+    parser = Kemal::ParamParser.new(json_request("application/json"), {"id" => "%2520"})
+
+    parser.url["id"].should eq("%20")
+    parser.query["q"] = "changed"
+    parser.body["field"] = "added"
+    parser.json["id"] = 42_i64
+
+    parser.url["id"].should eq("%20")
+    parser.query["q"].should eq("changed")
+    parser.body["field"].should eq("added")
+    parser.json["id"].should eq(42)
+    parser.raw_body.should eq(%({"id": 7}))
+  end
+
   it "parses query params" do
     Route.new "POST", "/" do |env|
       hasan = env.params.query["hasan"]
@@ -261,6 +283,48 @@ describe "ParamParser" do
   end
 
   describe "raw_body" do
+    it "copies a buffered body and leaves the next request untouched" do
+      bytes = "abcdefnext".to_slice.dup
+      input = IO::Memory.new(bytes)
+      body = IO::Sized.new(input, 6)
+      Kemal.config.max_request_body_size = 6
+      parser = Kemal::ParamParser.new(HTTP::Request.new("POST", "/", body: body))
+
+      parser.raw_body.should eq("abcdef")
+      body.read_remaining.should eq(0)
+      input.gets_to_end.should eq("next")
+      bytes.fill(0_u8)
+      parser.raw_body.should eq("abcdef")
+    end
+
+    it "reads the whole fixed-length body when only a prefix is buffered" do
+      input = PartialPeekBody.new("abcdefnext")
+      body = IO::Sized.new(input, 6)
+      parser = Kemal::ParamParser.new(HTTP::Request.new("POST", "/", body: body))
+
+      parser.raw_body.should eq("abcdef")
+      input.gets_to_end.should eq("next")
+    end
+
+    it "accepts the maximum Int32 limit for buffered and partially buffered bodies" do
+      Kemal.config.max_request_body_size = Int32::MAX
+      [IO::Memory.new("abcdefnext"), PartialPeekBody.new("abcdefnext")].each do |input|
+        body = IO::Sized.new(input, 6)
+        parser = Kemal::ParamParser.new(HTTP::Request.new("POST", "/", body: body))
+
+        parser.raw_body.should eq("abcdef")
+        input.gets_to_end.should eq("next")
+      end
+    end
+
+    it "applies the body limit even when all bytes are buffered" do
+      Kemal.config.max_request_body_size = 5
+      body = IO::Sized.new(IO::Memory.new("abcdef"), 6)
+      parser = Kemal::ParamParser.new(HTTP::Request.new("POST", "/", body: body))
+
+      expect_raises(Kemal::Exceptions::PayloadTooLarge) { parser.raw_body }
+    end
+
     it "returns raw body for url-encoded form" do
       request = HTTP::Request.new(
         "POST",
@@ -353,6 +417,15 @@ describe "ParamParser" do
   end
 
   context "JSON media types" do
+    it "keeps the buffered body available after parsing JSON" do
+      data = %({"name":"Kemal","nested":{"key":3}})
+      body = IO::Sized.new(IO::Memory.new(data), data.bytesize)
+      request = HTTP::Request.new("POST", "/", HTTP::Headers{"Content-Type" => "application/json"}, body)
+      parser = Kemal::ParamParser.new(request)
+      parser.json["nested"].as(Hash(String, JSON::Any))["key"].as_i.should eq(3)
+      parser.raw_body.should eq(data)
+    end
+
     it "parses a structured-syntax +json type" do
       # RFC 6839: `application/vnd.api+json`, `application/ld+json`, ... are JSON.
       Kemal::ParamParser.new(json_request("application/vnd.api+json")).json["id"].should eq(7)
@@ -611,6 +684,40 @@ describe "ParamParser" do
   end
 
   context "all_files" do
+    it "shares one multipart parse between grouped uploads, single uploads and fields" do
+      body = <<-MULTIPART
+        --AaB03x\r
+        Content-Disposition: form-data; name="docs[]"; filename="f0.txt"\r
+        \r
+        first\r
+        --AaB03x\r
+        Content-Disposition: form-data; name="title"\r
+        \r
+        example\r
+        --AaB03x\r
+        Content-Disposition: form-data; name="photo"; filename="f1.txt"\r
+        \r
+        photo\r
+        --AaB03x\r
+        Content-Disposition: form-data; name="docs[]"; filename="f2.txt"\r
+        \r
+        last\r
+        --AaB03x--\r
+        MULTIPART
+      parser = Kemal::ParamParser.new(multipart_request(body))
+
+      docs = parser.all_files["docs[]"]
+      docs.map(&.filename).should eq(%w[f0.txt f2.txt])
+      photo = parser.files["photo"]
+      photo.filename.should eq("f1.txt")
+      parser.body["title"].should eq("example")
+      parser.all_files["docs[]"].should be(docs)
+      parser.cleanup_temporary_files
+      (docs + [photo]).each { |upload| File.exists?(upload.path).should be_false }
+    ensure
+      parser.try &.cleanup_temporary_files
+    end
+
     it "parses the body on first access" do
       boundary = "AaB03x"
       body = <<-MULTIPART

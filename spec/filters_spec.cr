@@ -24,6 +24,13 @@ class DeferredCloseHandler
 end
 
 describe "Kemal::FilterHandler" do
+  it "preserves filter keys for built-in and custom methods" do
+    (FILTER_METHODS.map(&.upcase) + %w[HEAD PROPFIND get]).each do |verb|
+      Kemal::FilterHandler.filter_key(verb, :before).should eq("before/#{verb}")
+      Kemal::FilterHandler.filter_key(verb, :after).should eq("after/#{verb}")
+    end
+  end
+
   it "handles with upcased 'POST'" do
     filter_handler = Kemal::FilterHandler.new
     filter_handler._add_route_filter("POST", "*", :before) do |env|
@@ -456,9 +463,13 @@ describe "Kemal::FilterHandler" do
     end
 
     it "matches each filter path exactly where radix does on its own" do
-      filter_paths = ["/", "/admin", "/admin/", "/admin/*", "/users/:id", "/users/:id/posts", "/a//b", "/files/*path"]
+      filter_paths = ["/", "/admin", "/admin/", "/admin/*", "/users/:id", "/users/:id/posts", "/a//b", "/files/*path",
+                      "/@:name", "/items:action", "/users/:id/", "/city/:name", "/v1/*rest/end"]
       request_paths = ["/", "/admin", "/admin/", "/admin/x", "/adminx", "/users", "/users/", "/users/5",
-                       "/users/5/", "/users/5/posts", "/a//b", "/a/b", "/files", "/files/x/y"]
+                       "/users/5/", "/users/5/posts", "/a//b", "/a/b", "/files", "/files/x/y",
+                       "/filesx", "/files/", "/users//", "/users//posts", "/users/%2F", "/users/:id",
+                       "/@", "/@kim", "/@kim/posts", "/items", "/items:purge", "/itemsets", "/items/a",
+                       "/city/%ED%95%9C%EA%B8%80", "/city/", "/v1", "/v1/", "/v1/nested/path", "/v1x"]
 
       filter_paths.each do |filter_path|
         radix = Radix::Tree(Bool).new
@@ -473,6 +484,31 @@ describe "Kemal::FilterHandler" do
           {filter_path, request_path, ran}.should eq({filter_path, request_path, radix.find("/before/ALL/#{request_path}").found?})
         end
       end
+    end
+
+    it "keeps filter order when simple matches and Radix lookups overlap" do
+      calls = [] of String
+      before_get "/items/:id/parts/:part" { calls << "first" }
+      before_get "/items/*" { calls << "glob" }
+      before_get "/items/:id/parts/*rest" { calls << "last" }
+      get "/items/:id/parts/:part" { |env| env.params.url["part"] }
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/items/42/parts/a%2Fb"))
+      calls.should eq(%w[first glob last])
+      response.body.should eq("a/b")
+    end
+
+    it "preserves full Radix keys when a custom verb contains a marker" do
+      handler = Kemal::FilterHandler.new
+      ran = false
+      handler.before("X*READ", "/items/:id") { ran = true }
+      Kemal::RouteHandler::INSTANCE.add_route("X*READ", "/other") { "ok" }
+      request = HTTP::Request.new("X*READ", "/other")
+      handler.call(HTTP::Server::Context.new(request, HTTP::Server::Response.new(IO::Memory.new)))
+
+      tree = Radix::Tree(Bool).new
+      tree.add "/before/X*READ//items/:id", true
+      ran.should eq(tree.find("/before/X*READ//other").found?)
     end
 
     it "runs a filter path whose key the shared tree split" do

@@ -41,7 +41,46 @@ module Kemal
     # radix still matches. A request path that does not start with it cannot
     # match, and is turned away without `Radix::Tree#find`, which allocates a
     # result and a params hash on every call.
-    @path_filters : Hash(String, Array({String, Radix::Tree(Array(FilterBlock))}))
+    @path_filters = Hash(String, Array(PathFilter)).new
+
+    private class PathFilter
+      getter blocks : Array(FilterBlock)
+      @literal : String
+      @prefix : String
+      @terminal_param : Bool
+      @match_full_key : Bool
+
+      def initialize(key : String, @path : String, @blocks : Array(FilterBlock))
+        @tree = Radix::Tree(Bool).new
+        @tree.add key, true
+        marker = key.byte_index(/[:*]/) || key.bytesize
+        # Only the request path varies within a verb/type bucket. A custom
+        # verb containing a Radix marker still needs the entire key.
+        offset = key.bytesize - @path.bytesize
+        @match_full_key = marker < offset
+        @literal = @match_full_key ? "" : key.byte_slice(offset, marker - offset)
+        @prefix = @literal.rchop('/')
+        @terminal_param = @tree.root.named? && !key.byte_index('/', marker)
+      end
+
+      def matches?(path : String, &) : Bool
+        return @tree.find(yield).found? if @match_full_key
+        return false unless path.starts_with?(@prefix)
+
+        # A single-key tree has no competing routes. Only the match matters,
+        # so skip building unused Radix params for these unambiguous hits.
+        return true if path == @path
+        if path.starts_with?(@literal)
+          return true if @tree.root.glob?
+          if @terminal_param && path.bytesize > @literal.bytesize
+            return true unless path.byte_index('/', @literal.bytesize)
+          end
+        end
+
+        # Leave empty segments, trailing slashes and compound patterns to Radix.
+        @tree.find(yield).found?
+      end
+    end
 
     # Path filters no longer enter this tree - it would refuse some
     # combinations of them (`Radix::Tree::SharedKeyError`) that the per-path
@@ -54,7 +93,7 @@ module Kemal
       @tree = tree
       @exact_filters = Hash(String, Array(FilterBlock)).new
       @global_filters = Hash(String, Array(FilterBlock)).new
-      @path_filters = Hash(String, Array({String, Radix::Tree(Array(FilterBlock))})).new
+      @path_filters = Hash(String, Array(PathFilter)).new
       @router_filters = false
     end
 
@@ -63,7 +102,6 @@ module Kemal
       @tree = Radix::Tree(Array(FilterBlock)).new
       @exact_filters = Hash(String, Array(FilterBlock)).new
       @global_filters = Hash(String, Array(FilterBlock)).new
-      @path_filters = Hash(String, Array({String, Radix::Tree(Array(FilterBlock))})).new
       @router_filters = false
       Kemal.config.add_filter_handler(self)
     end
@@ -142,28 +180,24 @@ module Kemal
     def _add_route_filter(verb : String, path, type, filter : FilterBlock)
       register
 
+      filter_key = FilterHandler.filter_key(verb, type)
       if WILDCARD_PATHS.includes?(path)
-        key = FilterHandler.filter_key(verb, type)
-
-        if filters = @global_filters[key]?
+        if filters = @global_filters[filter_key]?
           filters << filter
         else
-          @global_filters[key] = [filter]
+          @global_filters[filter_key] = [filter]
         end
 
         return
       end
 
-      key = radix_path(verb, path, type)
+      key = radix_path(filter_key, path)
 
       if filters = @exact_filters[key]?
         filters << filter
       else
         filters = [filter]
-        path_tree = Radix::Tree(Array(FilterBlock)).new
-        path_tree.add key, filters
-        prefix = key[0, key.index(/[:*]/) || key.size].rchop('/')
-        (@path_filters[FilterHandler.filter_key(verb, type)] ||= [] of {String, Radix::Tree(Array(FilterBlock))}) << {prefix, path_tree}
+        (@path_filters[filter_key] ||= [] of PathFilter) << PathFilter.new(key, path, filters)
         @exact_filters[key] = filters
       end
     end
@@ -233,18 +267,15 @@ module Kemal
         run_filters(global_filters, type, context)
       end
 
-      # Without path filters for this verb/type - only `before_all` and friends,
-      # say - skip the radix key allocation and the lookups altogether.
+      # Share one full key across the filters that need the Radix fallback.
+      # Simple matches and prefix misses only inspect the path.
       if path_trees = @path_filters[key]?
-        radix_key = radix_path(verb, path, type)
+        radix_key = nil
         ran = nil
-        path_trees.each do |prefix, path_tree|
-          next unless radix_key.starts_with?(prefix)
+        path_trees.each do |filter|
+          next unless filter.matches?(path) { radix_key ||= radix_path(key, path) }
 
-          lookup = path_tree.find(radix_key)
-          next unless lookup.found?
-
-          lookup.payload.each do |block|
+          filter.blocks.each do |block|
             return if halted?(type, context)
             # A block registered for several paths at once - `before_all
             # ["/admin", "/admin/*"]` - runs once, however many of them match.
@@ -273,12 +304,20 @@ module Kemal
       type == :before && context.response.answered?
     end
 
-    private def radix_path(verb : String?, path : String, type : Symbol)
-      "/#{type}/#{verb}/#{path}"
+    private def radix_path(key : String, path : String)
+      "/#{key}/#{path}"
     end
 
     # :nodoc:
     def self.filter_key(verb : String?, type : Symbol) : String
+      # Dispatch looks up ALL and the request method both before and after the
+      # route. Reuse literal keys for these lookups without caching custom verbs.
+      {% for method in FILTER_METHODS + ["head"] %}
+        if verb == {{ method.upcase }}
+          return {{ "before/" + method.upcase }} if type == :before
+          return {{ "after/" + method.upcase }} if type == :after
+        end
+      {% end %}
       "#{type}/#{verb}"
     end
 

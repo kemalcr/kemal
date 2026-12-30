@@ -18,7 +18,7 @@ module Kemal
       end
     end
 
-    @capacity : Int32
+    getter capacity : Int32
     @map : Hash(K, Node(K, V))
     @head : Node(K, V)? # most-recent
     @tail : Node(K, V)? # least-recent
@@ -42,16 +42,22 @@ module Kemal
     end
 
     def put(key : K, value : V) : Nil
+      return if @capacity <= 0
+
       if node = @map[key]?
         node.value = value
         move_to_front(node)
         return
       end
 
-      # Evict before adding to avoid unnecessary hash resize
-      evict_if_at_capacity
-
-      node = Node(K, V).new(key, value)
+      # A full cache can reuse the detached tail for the incoming entry.
+      if @map.size >= @capacity && (node = @tail)
+        delete(node.key)
+        node.key = key
+        node.value = value
+      else
+        node = Node(K, V).new(key, value)
+      end
       @map[key] = node
       insert_front(node)
     end
@@ -73,6 +79,14 @@ module Kemal
         nxt.prev = prev
       else
         @tail = prev
+      end
+    end
+
+    def delete_if(& : K, V -> Bool) : Nil
+      node = @head
+      while current = node
+        node = current.next
+        delete(current.key) if yield current.key, current.value
       end
     end
 
@@ -100,24 +114,6 @@ module Kemal
 
       insert_front(node)
     end
-
-    private def evict_if_at_capacity
-      return if @map.size < @capacity
-
-      if lru = @tail
-        # unlink tail
-        prev = lru.prev
-        if prev
-          prev.next = nil
-          @tail = prev
-        else
-          # only one element
-          @head = nil
-          @tail = nil
-        end
-        @map.delete(lru.key)
-      end
-    end
   end
 
   class RouteHandler
@@ -129,16 +125,40 @@ module Kemal
 
     getter cached_routes
 
+    @revision = 0_u64
+    @simple_routes = true
+
     # Setter is synchronized for thread-safety when specs reset the cache.
     def cached_routes=(cache : LRUCache(String, Radix::Result(Route)))
-      @cache_mutex.synchronize { @cached_routes = cache }
+      @cache_mutex.synchronize { reset_cache(cache) }
+    end
+
+    # :nodoc:
+    def resize_cache(capacity : Int32) : Nil
+      @cache_mutex.synchronize do
+        return if @cached_routes.capacity == capacity
+        reset_cache(LRUCache(String, Radix::Result(Route)).new(capacity))
+      end
+    end
+
+    private def reset_cache(cache)
+      @revision &+= 1
+      @cached_routes = cache
+      @admissions = ADMISSION_BURST
+      @recent_misses = Set(UInt64).new
     end
 
     # Rebuilds the verb index `allowed_methods` probes with, so a tree handed
     # over wholesale advertises the routes it already carries instead of none.
     def routes=(routes : Radix::Tree(Route))
-      @registered_methods = collect_methods(routes.root)
-      @routes = routes
+      methods = collect_methods(routes.root)
+      @cache_mutex.synchronize do
+        @registered_methods = methods
+        rebuild_probe_methods
+        @routes = routes
+        @simple_routes = routes.root.placeholder?
+        reset_cache(LRUCache(String, Radix::Result(Route)).new(@cached_routes.capacity))
+      end
     end
 
     def initialize
@@ -146,6 +166,15 @@ module Kemal
       @registered_methods = Set(String).new
       @cached_routes = LRUCache(String, Radix::Result(Route)).new(Kemal.config.max_route_cache_size)
       @cache_mutex = Mutex.new
+    end
+
+    # Keep registration order for route_on_path, but probe in Allow order.
+    # A standalone HEAD comes last. GET supplies its own implicit HEAD.
+    private ALLOW_ORDER = HTTP_METHODS.map(&.upcase) + ["HEAD"]
+    @probe_methods = [] of String
+
+    private def rebuild_probe_methods
+      @probe_methods = ALLOW_ORDER.select { |method| @registered_methods.includes?(method) }
     end
 
     private def collect_methods(node : Radix::Node(Route), methods = Set(String).new) : Set(String)
@@ -162,18 +191,64 @@ module Kemal
 
     # Adds a given route to routing tree.
     def add_route(method : String, path : String, filters : FilterHandler::ScopedFilters? = nil, &handler : HTTP::Server::Context -> _)
-      add_to_radix_tree method, path, Route.new(method, path, filters, &handler)
-      # A HEAD request served through the GET fallback is cached under the HEAD
-      # key. A HEAD route registered for that path afterwards has to drop that
-      # entry or the stale fallback keeps winning - and it now also decides which
-      # verb scoped filters and only/exclude rules apply. Only the one key is
-      # dropped, so the rest of the cache and its capacity survive.
-      if method == "HEAD"
-        @cache_mutex.synchronize { @cached_routes.delete(radix_path(method, path)) }
+      key = radix_path(method, path)
+      route = Route.new(method, path, filters, &handler)
+      @cache_mutex.synchronize do
+        @routes.add key, route
+        @revision &+= 1
+        rebuild_probe_methods if @registered_methods.add?(method)
+        # Distinct literal paths cannot displace one another unless a route
+        # ends in a slash or a HEAD registration replaces a GET fallback.
+        @simple_routes &&= !path.ends_with?('/') && !key.includes?(':') && !key.includes?('*')
+        if @cached_routes.size > 0 && (!@simple_routes || method == "HEAD")
+          invalidate_matches(method)
+        end
       end
     end
 
-    # Looks up the route from the Radix::Tree for the first time and caches to improve performance.
+    # Adding a route can split existing Radix nodes, changing even an empty
+    # glob or trailing-slash match on a different path. Keep exact literals
+    # and other verbs, but discard ambiguous results for the affected verb.
+    private def invalidate_matches(method : String)
+      @cached_routes.delete_if do |key, result|
+        route = result.payload
+        # Implicit HEAD entries carry the GET payload.
+        next true if method == "HEAD" && route.method == "GET" && key.starts_with?("/HEAD/")
+        # Splitting the root also changes captures for a verbatim pattern.
+        next true if key.includes?(':') || key.includes?('*')
+        route.method == method && (!result.params.empty? || key.ends_with?('/') || route.path.ends_with?('/'))
+      end
+    end
+
+    # Give a cold cache room for a burst of requests. Each reused parameterized
+    # path earns one more first-use insertion. A stream of unique IDs eventually
+    # stores only hashes, leaving the LRU and frequently used routes intact.
+    private ADMISSION_BURST = 64
+    @admissions = ADMISSION_BURST
+    @recent_misses = Set(UInt64).new
+
+    # Called under @cache_mutex. The hash only decides whether to insert the
+    # freshly resolved result. A hit always requires the complete method/path.
+    private def admit_route?(key : String, route : Radix::Result(Route)) : Bool
+      return true if route.params.empty? || @cached_routes.capacity <= ADMISSION_BURST
+
+      if @admissions > 0
+        @admissions -= 1
+        return true
+      end
+
+      hash = key.hash
+      if @recent_misses.includes?(hash)
+        @admissions = 1
+        return true
+      end
+
+      @recent_misses.clear if @recent_misses.size >= @cached_routes.capacity
+      @recent_misses << hash
+      false
+    end
+
+    # Look up a route in the LRU or resolve it through Radix.
     # Cache access is synchronized so multiple fibers can call this concurrently.
     #
     # A method and path that cannot both be believed - see `Utils.routable?` - resolve
@@ -183,27 +258,30 @@ module Kemal
 
       lookup_path = radix_path(verb, path)
 
-      @cache_mutex.synchronize do
+      routes, revision = @cache_mutex.synchronize do
         if cached_route = @cached_routes.get(lookup_path)
+          @admissions += 1 if @admissions < ADMISSION_BURST && !cached_route.params.empty?
           return cached_route
         end
+        {@routes, @revision}
       end
 
-      route = @routes.find(lookup_path)
+      route = routes.find(lookup_path)
 
       if verb == "HEAD" && !route.found?
         # On HEAD requests, implicitly fallback to running the GET handler.
-        get_lookup_path = radix_path("GET", path)
-        get_route = @routes.find(get_lookup_path)
-        # Cache the HEAD->GET fallback result using the original HEAD lookup_path
-        if get_route.found?
-          @cache_mutex.synchronize { @cached_routes.put(lookup_path, get_route) }
-        end
-        route = get_route
-      elsif route.found?
-        @cache_mutex.synchronize { @cached_routes.put(lookup_path, route) }
+        # Keep the original HEAD key for the cache.
+        route = routes.find(radix_path("GET", path))
       end
 
+      if route.found?
+        @cache_mutex.synchronize do
+          # An earlier lookup must not repopulate an invalidated cache.
+          if revision == @revision && admit_route?(lookup_path, route)
+            @cached_routes.put(lookup_path, route)
+          end
+        end
+      end
       route
     end
 
@@ -230,37 +308,22 @@ module Kemal
     # A `ws` route is reported as `GET`: the opening handshake is a `GET`
     # (RFC 6455 §4.1), so a path carrying one does support the method. It gets
     # no `HEAD` - the upgrade is the only thing served there, and
-    # `Kemal::WebSocketHandler` answers nothing else. The probe sits outside the
-    # `@registered_methods` shortcut above because that index only tracks HTTP
-    # routes, so a WebSocket-only app would otherwise report nothing at all. It
-    # is skipped once an HTTP route has already put `GET` in the list.
-    #
-    # It adds one lookup in a separate, WebSocket-only tree to every miss:
-    # measured at ~40ns on top of the ~490ns a two-verb probe already costs
-    # (Crystal 1.21, --release, Apple M-series), and unchanged whether or not
-    # the app registers any `ws` routes.
+    # `Kemal::WebSocketHandler` answers nothing else. Probe WebSocket routes
+    # separately so an app with no HTTP routes still advertises GET. Skip the
+    # lookup when no WebSocket routes exist or GET is already present.
     def allowed_methods(path : String) : Array(String)
       methods = [] of String
 
-      unless @registered_methods.empty?
-        {% for method in HTTP_METHODS %}
-          if @registered_methods.includes?({{ method.upcase }}) && @routes.find(radix_path({{ method.upcase }}, path)).found?
-            methods << {{ method.upcase }}
-            {% if method == "get" %}
-              methods << "HEAD"
-            {% end %}
-          end
-        {% end %}
+      @probe_methods.each do |method|
+        next if method == "HEAD" && methods.includes?("HEAD")
+        next unless @routes.find(radix_path(method, path)).found?
 
-        # There is no `head` route DSL verb, but `add_route` accepts one, so a
-        # `HEAD` route standing on its own still has to be advertised.
-        if !methods.includes?("HEAD") && @registered_methods.includes?("HEAD") &&
-           @routes.find(radix_path("HEAD", path)).found?
-          methods << "HEAD"
-        end
+        methods << method
+        methods << "HEAD" if method == "GET"
       end
 
-      if !methods.includes?("GET") && Kemal::WebSocketHandler::INSTANCE.lookup_ws_route(path).found?
+      ws = Kemal::WebSocketHandler::INSTANCE
+      if !methods.includes?("GET") && !ws.routes.root.placeholder? && ws.lookup_ws_route(path).found?
         methods.unshift("GET")
       end
 
@@ -361,12 +424,6 @@ module Kemal
 
     private def radix_path(method, path)
       "/#{method}#{path}"
-    end
-
-    private def add_to_radix_tree(method, path, route)
-      node = radix_path method, path
-      @registered_methods << method
-      @routes.add node, route
     end
   end
 end

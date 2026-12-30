@@ -416,6 +416,116 @@ describe "Kemal::RouteHandler" do
   end
 
   context "LRU cache" do
+    it "retains no results when the cache capacity is zero" do
+      cache = Kemal::LRUCache(String, Int32).new(0)
+      cache.put("a", 1)
+      cache.size.should eq(0)
+      cache.get("a").should be_nil
+    end
+
+    it "resets cached results and admission history when replacing the route tree" do
+      handler = Kemal::RouteHandler.new
+      handler.cached_routes = Kemal::LRUCache(String, Radix::Result(Kemal::Route)).new(128)
+      handler.add_route("GET", "/old/:id") { "old" }
+      200.times { |i| handler.lookup_route("GET", "/old/#{i}") }
+
+      tree = Radix::Tree(Kemal::Route).new
+      tree.add("/GET/new/:id", Kemal::Route.new("GET", "/new/:id") { "new" })
+      handler.routes = tree
+
+      handler.lookup_route("GET", "/old/0").found?.should be_false
+      handler.cached_routes.capacity.should eq(128)
+      result = handler.lookup_route("GET", "/new/1")
+      handler.cached_routes.get("/GET/new/1").should be(result)
+      handler.cached_routes.size.should eq(1)
+    end
+
+    it "refreshes cached GET and implicit HEAD matches when adding a literal route" do
+      handler = Kemal::RouteHandler.new
+      handler.add_route("GET", "/items/:id") { "item" }
+      handler.add_route("GET", "/health") { "ok" }
+      health = handler.lookup_route("GET", "/health")
+      %w[GET HEAD].each do |method|
+        %w[/items/me /items/me/].each do |path|
+          handler.lookup_route(method, path).payload.path.should eq("/items/:id")
+        end
+      end
+
+      handler.add_route("GET", "/items/me") { "me" }
+      %w[GET HEAD].each do |method|
+        %w[/items/me /items/me/].each do |path|
+          result = handler.lookup_route(method, path)
+          result.payload.path.should eq("/items/me")
+          result.params.should be_empty
+        end
+      end
+      handler.lookup_route("GET", "/health").should be(health)
+    end
+
+    it "rechecks empty glob matches after splitting a shared prefix" do
+      handler = Kemal::RouteHandler.new
+      handler.add_route("GET", "/files/*path") { "files" }
+      handler.lookup_route("GET", "/files").params.should eq({"path" => ""})
+
+      handler.add_route("GET", "/files/abc") { "abc" }
+      expected = handler.routes.find("/GET/files")
+      actual = handler.lookup_route("GET", "/files")
+      actual.payload?.should eq(expected.payload?)
+      actual.params.should eq(expected.params)
+    end
+
+    it "updates captures when a verbatim pattern is no longer the tree root" do
+      handler = Kemal::RouteHandler.new
+      handler.add_route("GET", "/items/:id") { "get" }
+      handler.lookup_route("GET", "/items/:id")
+      handler.add_route("POST", "/other") { "post" }
+
+      result = handler.lookup_route("GET", "/items/:id")
+      result.params.should eq(handler.routes.find("/GET/items/:id").params)
+    end
+
+    it "drops concrete HEAD fallbacks when adding a parameterized HEAD route" do
+      handler = Kemal::RouteHandler.new
+      handler.add_route("GET", "/items/:id") { "get" }
+      get = handler.lookup_route("GET", "/items/1")
+      %w[1 2].each do |id|
+        handler.lookup_route("HEAD", "/items/#{id}").payload.method.should eq("GET")
+      end
+
+      handler.add_route("HEAD", "/items/:id") { "head" }
+      %w[1 2].each do |id|
+        result = handler.lookup_route("HEAD", "/items/#{id}")
+        result.payload.method.should eq("HEAD")
+        result.params["id"].should eq(id)
+      end
+      handler.lookup_route("GET", "/items/1").should be(get)
+    end
+
+    it "keeps recency and values intact across eviction, deletion and replacement" do
+      cache = Kemal::LRUCache(String, Int32).new(2)
+      cache.put("a", 1)
+      cache.put("b", 2)
+      cache.get("a").should eq(1)
+      cache.put("c", 3)
+      cache.get("b").should be_nil
+      cache.put("a", 4)
+      cache.put("d", 5)
+      cache.get("c").should be_nil
+      cache.delete("d")
+      cache.get("a").should eq(4)
+      cache.size.should eq(1)
+    end
+
+    it "replaces a single-entry cache without retaining the previous key" do
+      cache = Kemal::LRUCache(Int32, String).new(1)
+      10.times do |i|
+        cache.put(i, i.to_s)
+        cache.get(i - 1).should be_nil
+        cache.get(i).should eq(i.to_s)
+        cache.size.should eq(1)
+      end
+    end
+
     it "evicts least recently used entries instead of clearing entirely" do
       # Use a small capacity to make the test fast and deterministic
       small_capacity = 8
@@ -541,6 +651,78 @@ describe "Kemal::RouteHandler" do
       end
 
       Kemal::RouteHandler::INSTANCE.cached_routes.size.should eq large_capacity
+    end
+
+    it "retains hot routes across a stream of one-off IDs and caches reused IDs" do
+      handler = Kemal::RouteHandler.new
+      handler.add_route("GET", "/items/:id") { "item" }
+      handler.add_route("GET", "/health") { "ok" }
+      hot = handler.lookup_route("GET", "/items/hot")
+      health = handler.lookup_route("GET", "/health")
+
+      3000.times do |i|
+        result = handler.lookup_route("GET", "/items/#{i}")
+        result.params["id"].should eq(i.to_s)
+        handler.lookup_route("GET", "/health").should be(health) if i % 16 == 0
+      end
+
+      handler.cached_routes.size.should be < handler.cached_routes.capacity
+      handler.cached_routes.get("/GET/items/hot").should be(hot)
+      handler.cached_routes.get("/GET/items/2999").should be_nil
+      reused = handler.lookup_route("GET", "/items/2999")
+      reused.params["id"].should eq("2999")
+      handler.lookup_route("GET", "/items/2999").should be(reused)
+    end
+
+    it "warms a working set larger than the initial burst and resets with the cache" do
+      handler = Kemal::RouteHandler.new
+      handler.add_route("GET", "/items/:id") { "item" }
+      handler.cached_routes = Kemal::LRUCache(String, Radix::Result(Kemal::Route)).new(256)
+      2.times do
+        256.times { |i| handler.lookup_route("GET", "/items/#{i}") }
+      end
+      handler.cached_routes.size.should eq(256)
+
+      500.times { |i| handler.lookup_route("GET", "/items/new-#{i}") }
+      handler.cached_routes = Kemal::LRUCache(String, Radix::Result(Kemal::Route)).new(256)
+      handler.lookup_route("GET", "/items/new")
+      handler.cached_routes.size.should eq(1)
+    end
+
+    it "keeps HEAD fallback, GET and POST keys separate after a burst of misses" do
+      handler = Kemal::RouteHandler.new
+      handler.add_route("GET", "/items/:id") { "get" }
+      handler.add_route("POST", "/items/:id") { "post" }
+      200.times { |i| handler.lookup_route("GET", "/items/#{i}") }
+
+      3.times do
+        %w[HEAD POST GET].each do |verb|
+          result = handler.lookup_route(verb, "/items/a%2Fb")
+          result.payload.method.should eq(verb == "HEAD" ? "GET" : verb)
+          result.params.should eq({"id" => "a%2Fb"})
+        end
+      end
+      %w[HEAD POST GET].each do |verb|
+        handler.cached_routes.get("/#{verb}/items/a%2Fb").should_not be_nil
+      end
+    end
+
+    it "isolates parameter values across concurrent hits and misses" do
+      handler = Kemal::RouteHandler.new
+      handler.add_route("GET", "/items/:id") { "item" }
+      handler.cached_routes = Kemal::LRUCache(String, Radix::Result(Kemal::Route)).new(128)
+      results = Channel(Bool).new
+
+      8.times do |worker|
+        spawn do
+          results.send(500.times.all? do |i|
+            id = i % 5 == 0 ? "shared" : "#{worker}-#{i}"
+            handler.lookup_route("GET", "/items/#{id}").params["id"]? == id
+          end)
+        end
+      end
+      8.times { results.receive.should be_true }
+      handler.cached_routes.size.should be <= 128
     end
 
     it "handles concurrent lookups safely" do
@@ -831,6 +1013,34 @@ describe "Kemal::RouteHandler" do
     end
 
     describe "#allowed_methods" do
+      it "keeps Allow order separate from route registration order" do
+        handler = Kemal::RouteHandler.new
+        %w[HEAD PATCH POST].each do |method|
+          handler.add_route(method, "/items/:id") { "ok" }
+        end
+
+        handler.allowed_methods("/items/1").should eq(%w[POST PATCH HEAD])
+        handler.add_route("GET", "/items/:id") { "ok" }
+        handler.allowed_methods("/items/2").should eq(%w[GET HEAD POST PATCH])
+        handler.route_on_path("/items/2").try(&.method).should eq("HEAD")
+        handler.cached_routes.size.should eq(0)
+      end
+
+      it "reflects route tree replacements and later WebSocket registrations" do
+        handler = Kemal::RouteHandler.new
+        handler.add_route("GET", "/shared") { "ok" }
+        handler.allowed_methods("/shared").should eq(%w[GET HEAD])
+        handler.routes = Radix::Tree(Kemal::Route).new
+        handler.allowed_methods("/shared").should be_empty
+
+        handler.add_route("POST", "/shared") { "ok" }
+        handler.allowed_methods("/shared").should eq(["POST"])
+        ws "/shared" do |socket|
+          socket.send("hello")
+        end
+        handler.allowed_methods("/shared").should eq(%w[GET POST])
+      end
+
       it "sees routes in a tree assigned wholesale" do
         tree = Radix::Tree(Kemal::Route).new
         tree.add("/GET/preloaded", Kemal::Route.new("GET", "/preloaded") { "p" })

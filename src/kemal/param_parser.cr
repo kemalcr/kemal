@@ -62,25 +62,31 @@ module Kemal
     # :nodoc:
     alias AllParamTypes = String | Int64 | Float64 | Bool | Hash(String, JSON::Any) | Array(JSON::Any)?
 
+    # A request that only reads URL params needs none of the other collections.
+    getter query : HTTP::Params { HTTP::Params.parse(@request.query.to_s) }
+    getter json : Hash(String, AllParamTypes) { parse_json }
+
+    # Keep partial uploads reachable for cleanup even if parsing later fails.
+    private getter single_files : Hash(String, FileUpload) { {} of String => FileUpload }
+    private getter grouped_files : Hash(String, Array(FileUpload)) { {} of String => Array(FileUpload) }
+    private getter form_fields : HTTP::Params { HTTP::Params.new }
+
+    def files
+      parse_files
+      single_files
+    end
+
     # Files uploaded under a `name[]` field, every part of each. Parses the request body
     # on first access, like `files`.
     def all_files
-      files
-      @all_files
+      parse_files
+      grouped_files
     end
 
     def initialize(@request : HTTP::Request, url : Hash(String, String) = {} of String => String)
       # Own a copy so in-place URI decode cannot mutate a shared/cached Radix params hash.
       @url = url.dup
-      @query = HTTP::Params.new({} of String => Array(String))
-      @body = HTTP::Params.new({} of String => Array(String))
-      @json = {} of String => AllParamTypes
-      @files = {} of String => FileUpload
-      @all_files = {} of String => Array(FileUpload)
       @url_parsed = false
-      @query_parsed = false
-      @body_parsed = false
-      @json_parsed = false
       @files_parsed = false
       @cached_body = nil
     end
@@ -93,11 +99,16 @@ module Kemal
     # part by part, and reading it whole here would consume the stream those parts
     # come from. It returns `""` for such a request; use `files` and `body` instead.
     def raw_body : String
+      read_raw_body(check_multipart: true)
+    end
+
+    # Form and JSON parsers already checked the media type.
+    private def read_raw_body(*, check_multipart : Bool = false) : String
       if cached = @cached_body
         return cached
       end
 
-      return @cached_body = "" if media_type == MULTIPART_FORM
+      return @cached_body = "" if check_multipart && media_type == MULTIPART_FORM
 
       validate_content_length!
       @cached_body = if body_io = @request.body
@@ -112,7 +123,10 @@ module Kemal
     private def media_type : String?
       return unless value = @request.headers["Content-Type"]?
 
-      value.split(';', 2)[0].strip.downcase
+      if separator = value.byte_index(';')
+        value = value.byte_slice(0, separator)
+      end
+      value.strip.downcase
     end
 
     # `application/json`, or a structured-syntax suffix type such as
@@ -125,10 +139,8 @@ module Kemal
     end
 
     def cleanup_temporary_files
-      return if @files.empty? && @all_files.empty?
-
-      @files.each_value &.cleanup
-      @all_files.each_value do |file_uploads|
+      @single_files.try &.each_value &.cleanup
+      @grouped_files.try &.each_value do |file_uploads|
         file_uploads.each &.cleanup
       end
     end
@@ -139,40 +151,24 @@ module Kemal
       @url_parsed = false
     end
 
-    # `URI.decode` passes a malformed percent-escape through unchanged rather than
-    # raising, so there is nothing here to rescue; a bare `rescue` would only have
-    # hidden a bug elsewhere as a silently undecoded value.
-    private def unescape_url_param(value : String)
-      value.empty? ? value : URI.decode(value)
+    def url
+      unless @url_parsed
+        @url.transform_values! { |value| URI.decode(value) }
+        @url_parsed = true
+      end
+      @url
     end
 
-    {% for method in PARTS %}
-      def {{ method.id }}
-        # check memoization
-        return @{{ method.id }} if @{{ method.id }}_parsed
-
-        parse_{{ method.id }}
-        # memoize
-        @{{ method.id }}_parsed = true
-        @{{ method.id }}
-      end
-    {% end %}
-
-    private def parse_body
+    getter body : HTTP::Params do
       case media_type
       when URL_ENCODED_FORM
-        @body = parse_part(raw_body)
+        HTTP::Params.parse(read_raw_body)
       when MULTIPART_FORM
         parse_files
+        form_fields
+      else
+        HTTP::Params.new
       end
-    end
-
-    private def parse_query
-      @query = parse_part(@request.query)
-    end
-
-    private def parse_url
-      @url.each { |key, value| @url[key] = unescape_url_param(value) }
     end
 
     private def parse_files
@@ -199,17 +195,16 @@ module Kemal
           end
 
           if name.ends_with?("[]")
-            @all_files[name] ||= [] of FileUpload
-            @all_files[name] << FileUpload.new(upload)
+            (grouped_files[name] ||= [] of FileUpload) << FileUpload.new(upload)
           else
             # A later part with the same name replaces the earlier one. The replaced
             # upload leaves the parser here and is no longer reachable by cleanup, so it
             # is unwound now rather than left on disk.
-            @files[name]?.try &.cleanup
-            @files[name] = FileUpload.new(upload)
+            single_files[name]?.try &.cleanup
+            single_files[name] = FileUpload.new(upload)
           end
         else
-          @body.add(name, read_body_with_limit(upload.body, multipart_form_field_limit))
+          form_fields.add(name, read_body_with_limit(upload.body, multipart_form_field_limit))
         end
         in_part = false
       end
@@ -235,33 +230,25 @@ module Kemal
     # - If request body is a JSON `Hash` then all the params are parsed and added into `params`.
     # - If request body is a JSON `Array` it's added into `params` as `_json` and can be accessed like `params["_json"]`.
     private def parse_json
-      return unless json_body?
+      params = {} of String => AllParamTypes
+      return params unless json_body?
 
-      body_str = raw_body
-      return if body_str.empty?
+      body_str = read_raw_body
+      return params if body_str.empty?
 
       case json = JSON.parse(body_str).raw
       when Hash
         json.each do |key, value|
-          @json[key] = value.raw
+          params[key] = value.raw
         end
       when Array
-        @json["_json"] = json
+        params["_json"] = json
       else
         # Ignore non Array or Hash json values
       end
+      params
     rescue ex : JSON::ParseException
       raise Kemal::Exceptions::BadRequest.new(cause: ex)
-    end
-
-    private def parse_part(part : IO?)
-      return HTTP::Params.new({} of String => Array(String)) unless part
-      body_str = read_body_with_limit(part)
-      HTTP::Params.parse(body_str)
-    end
-
-    private def parse_part(part : String?)
-      HTTP::Params.parse part.to_s
     end
 
     private def validate_content_length!
@@ -273,8 +260,18 @@ module Kemal
     end
 
     private def read_body_with_limit(io : IO, limit : Int32 = Kemal.config.max_request_body_size) : String
+      # A fixed-length body may already fit in the connection buffer.
+      # Copy it before advancing the IO, which can invalidate the peeked slice.
+      if io.is_a?(IO::Sized) && io.read_remaining <= limit
+        if (bytes = io.peek) && bytes.size == io.read_remaining
+          body = String.new(bytes)
+          io.skip(bytes.size)
+          return body
+        end
+      end
+
       String.build do |str|
-        bytes_read = IO.copy(io, str, limit + 1)
+        bytes_read = IO.copy(io, str, limit.to_i64 + 1)
         if bytes_read > limit
           raise Exceptions::PayloadTooLarge.new
         end

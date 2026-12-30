@@ -10,19 +10,15 @@ class HTTP::Server
 
     macro finished
       alias StoreTypes = Union({{ STORE_MAPPINGS.splat }})
-      @store = {} of String => StoreTypes
+      @store : Hash(String, StoreTypes)?
       @cached_route_lookup : Radix::Result(Kemal::Route)?
       @cached_ws_route_lookup : Radix::Result(Kemal::WebSocket)?
     end
 
-    # Optimized: Use cached lookup results to avoid redundant route lookups
-    # when params is accessed after route_found? or route has already been called
     def params
-      ws_lookup = ws_route_lookup
-      if ws_lookup.found?
-        @params ||= Kemal::ParamParser.new(@request, ws_lookup.params)
-      else
-        @params ||= Kemal::ParamParser.new(@request, route_lookup.params)
+      @params ||= begin
+        lookup = ws_route_found? ? ws_route_lookup : route_lookup
+        Kemal::ParamParser.new(@request, lookup.params)
       end
     end
 
@@ -99,19 +95,28 @@ class HTTP::Server
     end
 
     def ws_route_found?
-      ws_route_lookup.found?
+      if cached = @cached_ws_route_lookup
+        return cached.found?
+      end
+
+      # An empty Radix tree still allocates a result and a params hash on a miss.
+      !Kemal::WebSocketHandler::INSTANCE.routes.root.placeholder? && ws_route_lookup.found?
+    end
+
+    private def store
+      @store ||= {} of String => StoreTypes
     end
 
     def get(name : String)
-      @store[name]
+      store[name]
     end
 
     def set(name : String, value : StoreTypes)
-      @store[name] = value
+      store[name] = value
     end
 
     def get?(name : String)
-      @store[name]?
+      @store.try &.[name]?
     end
 
     # Sets the response status code and returns self for chaining.
