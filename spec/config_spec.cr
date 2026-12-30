@@ -35,6 +35,24 @@ describe "Config" do
     Kemal::Config.new.powered_by_header?.should be_false
   end
 
+  it "applies the configured cache capacity to the application router" do
+    router = Kemal::RouteHandler::INSTANCE
+    router.add_route("GET", "/items/:id") { "item" }
+    Kemal.config.max_route_cache_size = 2
+    Kemal.config.setup
+    3.times { |i| router.lookup_route("GET", "/items/#{i}") }
+    router.cached_routes.size.should eq(2)
+
+    Kemal::Config.new.max_route_cache_size = 5
+    router.cached_routes.capacity.should eq(2)
+    Kemal.config.max_route_cache_size = 0
+    router.lookup_route("GET", "/items/1").params["id"].should eq("1")
+    router.cached_routes.size.should eq(0)
+
+    Kemal.config.clear
+    router.cached_routes.capacity.should eq(Kemal::Config.new.max_route_cache_size)
+  end
+
   it "sets host binding" do
     config = Kemal.config
     config.host_binding = "127.0.0.1"

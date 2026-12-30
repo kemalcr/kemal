@@ -36,7 +36,8 @@ module Kemal
     property serve_static : (Bool | Hash(String, Bool))
     property static_headers : (HTTP::Server::Context, String, File::Info ->)?
     property? powered_by_header : Bool = false
-    property max_route_cache_size : Int32
+    # Maximum cached route results. Zero disables the cache.
+    getter max_route_cache_size : Int32
     property max_request_body_size : Int32
     property max_multipart_form_field_size : Int32
     # Maximum number of file parts accepted in a single `multipart/form-data` request.
@@ -129,6 +130,12 @@ module Kemal
       @logger = logger
     end
 
+    # The application router is initialized before user configuration runs.
+    def max_route_cache_size=(size : Int32)
+      @max_route_cache_size = size
+      RouteHandler::INSTANCE.resize_cache(size) if same?(INSTANCE)
+    end
+
     def scheme
       ssl ? "https" : "http"
     end
@@ -151,7 +158,7 @@ module Kemal
       @static_headers = nil
       @shutdown_message = true
       @shutdown_timeout = 30.seconds
-      @max_route_cache_size = 1024
+      self.max_route_cache_size = 1024
       @max_request_body_size = 8 * 1024 * 1024
       @max_multipart_form_field_size = 8 * 1024 * 1024
       @max_file_uploads = 128
