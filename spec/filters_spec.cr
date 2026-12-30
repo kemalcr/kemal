@@ -1,5 +1,28 @@
 require "./spec_helper"
 
+# Holds the response back until the rest of the chain is done, as kemal-cache does:
+# `response.close` closes nothing yet.
+class DeferredCloseHandler
+  include HTTP::Handler
+
+  private class Capture < IO::Memory
+    def close : Nil
+    end
+  end
+
+  def call(context)
+    output = context.response.output
+    capture = Capture.new
+    context.response.output = capture
+    begin
+      call_next(context)
+    ensure
+      context.response.output = output
+    end
+    context.response.print capture.to_s
+  end
+end
+
 describe "Kemal::FilterHandler" do
   it "handles with upcased 'POST'" do
     filter_handler = Kemal::FilterHandler.new
@@ -510,6 +533,68 @@ describe "Kemal::FilterHandler" do
       response.status_code.should eq(401)
       response.body.should eq("auth required")
       calls.should eq(["guard", "after get", "after all"])
+    end
+
+    # An output that middleware wrapped may not say when the response under it is
+    # closed (the stdlib's compression) or may put closing it off (kemal-cache), so
+    # a refused request still ran its route.
+    {Kemal::CompressHandler, HTTP::CompressHandler, DeferredCloseHandler}.each do |output_handler|
+      it "keeps a refused request from its route under #{output_handler}" do
+        calls = [] of String
+        use output_handler.new
+        before_all "/halt" { |env| halt env, status_code: 401, response: "auth required" }
+        before_all "/redirect", &.redirect("/login")
+        before_all "/*" { calls << "global" }
+        before_all "/halt" { calls << "later filter" }
+        router = Kemal::Router.new
+        router.before { |env| halt env, status_code: 401, response: "auth required" }
+        router.get "/x" { calls << "handler"; "SECRET" }
+        router.post "/x" { calls << "handler"; "SECRET" }
+        router.sse "/events" { calls << "handler" }
+        mount "/router", router
+        {"/halt", "/redirect"}.each do |path|
+          get(path) { calls << "handler"; "SECRET" }
+          post(path) { calls << "handler"; "SECRET" }
+        end
+
+        {"/halt" => 401, "/redirect" => 302, "/router/x" => 401}.each do |path, status|
+          %w[GET HEAD POST].each do |method|
+            %w[identity gzip deflate].each do |coding|
+              calls.clear
+              response = call_request_on_app(HTTP::Request.new(method, path, HTTP::Headers{"Accept-Encoding" => coding}))
+              {path, method, coding, response.status_code, calls}.should eq({path, method, coding, status, ["global"]})
+              response.body.should_not contain("SECRET")
+            end
+          end
+        end
+        calls.clear
+        call_request_on_app(HTTP::Request.new("GET", "/router/events")).status_code.should eq(401)
+        calls.should eq(["global"])
+      end
+
+      it "keeps a refused handshake from its WebSocket route under #{output_handler}" do
+        opened = false
+        use output_handler.new
+        before_all { |env| halt env, status_code: 401, response: "auth required" }
+        ws("/ws") { opened = true }
+
+        response = call_request_on_app(HTTP::Request.new("GET", "/ws", ws_upgrade_headers_for_origin))
+        response.status_code.should eq(401)
+        opened.should be_false
+      end
+
+      it "renders the error page of a refused request under #{output_handler}" do
+        ran = false
+        use output_handler.new
+        error(401) { "error page" }
+        before_all { |env| halt env.status(401) }
+        get("/") { ran = true; "SECRET" }
+
+        response = call_request_on_app(HTTP::Request.new("GET", "/"))
+        response.status_code.should eq(401)
+        response.body.should_not contain("SECRET")
+        ran.should be_false
+      end
     end
 
     it "runs no path filter after a global filter that halts" do

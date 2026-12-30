@@ -284,7 +284,7 @@ module Kemal
       # A filter that already answered - `halt` - leaves nothing to route and
       # nothing to advertise, so this comes before the miss handling below and
       # spares it the per-verb probe.
-      return if context.response.closed?
+      return if context.response.answered?
 
       # The route key below is the method concatenated with the path, so a method
       # that is not an RFC 9110 token - one carrying a `/` - decides for itself
