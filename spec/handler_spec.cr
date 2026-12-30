@@ -160,6 +160,177 @@ class ApiPrefixHandler < Kemal::Handler
   end
 end
 
+# Answers with the name of its class instead of the route, for the requests its
+# `only` and `exclude` rules leave to it.
+abstract class ScopedGuard < Kemal::Handler
+  def call(env)
+    return call_next(env) if exclude_match?(env) || !only_match?(env)
+    env.response.print self.class.name
+  end
+end
+
+class ParentGuard < ScopedGuard
+  only ["/admin"], "*"
+  only ["/api/*"], "POST"
+  exclude ["/api/login"], "*"
+end
+
+class ChildGuard < ParentGuard
+end
+
+class GrandchildGuard < ChildGuard
+end
+
+class OwnOnlyGuard < ParentGuard
+  only ["/own", "/api/*"], "*"
+end
+
+class OwnOnlyChildGuard < OwnOnlyGuard
+end
+
+class OwnExcludeGuard < ParentGuard
+  exclude ["/admin"], "*"
+end
+
+class NoExcludeGuard < ParentGuard
+  exclude [] of String
+end
+
+private class PrivateGuard < ParentGuard
+end
+
+class GenericGuard(T) < ScopedGuard
+  only ["/admin", "/api/*"], "*"
+end
+
+class GenericChildGuard(T) < GenericGuard(T)
+end
+
+class SplatGuard(*T) < ScopedGuard
+  only ["/admin", "/api/*"], "*"
+end
+
+# `call` is here because older Crystal, such as 1.19, does not run the one of a
+# generic handler.
+abstract class OnlyGuard < Kemal::Handler
+  def call(env)
+    return call_next(env) unless only_match?(env)
+    env.response.print self.class.name
+  end
+end
+
+# Rules can also be declared in a method, for the paths an app passes in. They add
+# up per type, so every example takes another one for *role*.
+class ConfiguredGuard(T) < OnlyGuard
+  def initialize(@role : T, paths : Array(String), method : String = "*")
+    only paths, method
+  end
+
+  def self.protect(paths : Array(String))
+    only paths, "*"
+  end
+end
+
+module GuardRules
+  include Kemal::HandlerInterface
+
+  only ["/admin"], "*"
+
+  def call(env)
+    return call_next(env) unless only_match?(env)
+    env.response.print self.class.name
+  end
+end
+
+class ModuleGuard
+  include GuardRules
+end
+
+class ModuleOwnGuard
+  include GuardRules
+  only ["/own"], "*"
+end
+
+class ModuleOwnChildGuard < ModuleOwnGuard
+end
+
+class ConfiguredChildGuard < ConfiguredGuard(Float64)
+  def initialize
+    @role = 1.0
+  end
+end
+
+# A mixin without rules, which gives a class the interface once more.
+module MixedIn
+  include Kemal::HandlerInterface
+end
+
+class MixedInFirstGuard
+  include MixedIn
+  include GuardRules
+end
+
+class MixedInLastGuard
+  include GuardRules
+  include MixedIn
+
+  def call(env)
+    return call_next(env) unless only_match?(env)
+    env.response.print self.class.name
+  end
+end
+
+class MixedInChildGuard < ParentGuard
+  include MixedIn
+
+  def call(env)
+    return call_next(env) if exclude_match?(env) || !only_match?(env)
+    env.response.print self.class.name
+  end
+end
+
+# `only` may run more than once, in a block and conditionally.
+class RepeatedGuard < ScopedGuard
+  %w[GET POST].each { |method| only ["/admin"], method }
+  only ["/own"] if HTTP_METHODS.includes?("get")
+end
+
+class RepeatedChildGuard < RepeatedGuard
+end
+
+# Named like its namespace, private in it, and reading a constant of the app.
+module NamedGuard
+  class NamedGuard < ParentGuard
+  end
+
+  private class NestedPrivateGuard < NamedGuard
+  end
+
+  def self.nested : HTTP::Handler
+    NestedPrivateGuard.new
+  end
+end
+
+module Rules
+  PATHS = ["/own"]
+end
+
+class ConstantGuard < ScopedGuard
+  only Rules::PATHS
+end
+
+private def guarded(handler : HTTP::Handler) : Array(String)
+  use handler
+  {% for method in %w[get post] %}
+    {{ method.id }}("/*path") { "open" }
+  {% end %}
+
+  {"GET /admin", "POST /admin", "GET /api/x", "POST /api/x", "POST /api/login", "GET /own", "GET /other"}.select do |line|
+    method, path = line.split(' ')
+    call_request_on_app(HTTP::Request.new(method, path)).body == handler.class.name
+  end.to_a
+end
+
 describe "Handler" do
   it "adds custom handler before before_*" do
     filter_middleware = Kemal::FilterHandler.new
@@ -433,5 +604,121 @@ describe "Handler" do
 
     call_request_on_app(HTTP::Request.new("GET", "/admin/users")).body.should eq "AdminUsers"
     call_request_on_app(HTTP::Request.new("GET", "/api/users")).body.should eq "ApiUsers"
+  end
+
+  # `only` and `exclude` keep one set of rules per class. A subclass used to start
+  # from none, so a guard it inherited silently stood aside for every request.
+  describe "rules of a subclass" do
+    it "leaves the parent to go by its own rules" do
+      guarded(ParentGuard.new).should eq(["GET /admin", "POST /admin", "POST /api/x"])
+    end
+
+    {ChildGuard, GrandchildGuard, PrivateGuard}.each do |guard|
+      it "guards the paths of the parent with #{guard}" do
+        guarded(guard.new).should eq(["GET /admin", "POST /admin", "POST /api/x"])
+      end
+    end
+
+    it "guards the paths of the parent whatever the subclass is called" do
+      guarded(NamedGuard::NamedGuard.new).should eq(["GET /admin", "POST /admin", "POST /api/x"])
+    end
+
+    it "guards the paths of the parent with a private class in a namespace" do
+      guarded(NamedGuard.nested).should eq(["GET /admin", "POST /admin", "POST /api/x"])
+    end
+
+    {OwnOnlyGuard, OwnOnlyChildGuard}.each do |guard|
+      it "replaces the only rules of the parent and keeps its exclude rules with #{guard}" do
+        guarded(guard.new).should eq(["GET /api/x", "POST /api/x", "GET /own"])
+      end
+    end
+
+    it "replaces the exclude rules of the parent and keeps its only rules" do
+      guarded(OwnExcludeGuard.new).should eq(["POST /api/x", "POST /api/login"])
+    end
+
+    it "drops the exclude rules of the parent for an empty list" do
+      guarded(NoExcludeGuard.new).should eq(["GET /admin", "POST /admin", "POST /api/x", "POST /api/login"])
+    end
+
+    it "keeps them when the subclass mixes in a module with the interface" do
+      guarded(MixedInChildGuard.new).should eq(["GET /admin", "POST /admin", "POST /api/x"])
+    end
+
+    it "leaves the rules of the parent as they are when a subclass adds its own" do
+      guarded(OwnOnlyGuard.new)
+      Kemal.config.clear
+      Kemal::RouteHandler::INSTANCE.routes = Radix::Tree(Kemal::Route).new
+      guarded(ParentGuard.new).should eq(["GET /admin", "POST /admin", "POST /api/x"])
+    end
+  end
+
+  {GenericGuard(Int32), GenericChildGuard(String), SplatGuard(Int32, String)}.each do |guard|
+    it "applies the rules of a generic handler with #{guard}" do
+      guarded(guard.new).should eq(["GET /admin", "POST /admin", "GET /api/x", "POST /api/x", "POST /api/login"])
+    end
+  end
+
+  it "applies the rules a generic handler declares in a method" do
+    guarded(ConfiguredGuard.new(:admin, ["/admin", "/api/*"])).should eq(["GET /admin", "POST /admin", "GET /api/x", "POST /api/x", "POST /api/login"])
+  end
+
+  it "matches the rules a generic handler declares in a method" do
+    handler = ConfiguredGuard.new('a', ["/admin", "/api/*"])
+
+    matched = %w[/admin /api/x /other].select do |path|
+      handler.only_match?(HTTP::Server::Context.new(HTTP::Request.new("GET", path), HTTP::Server::Response.new(IO::Memory.new)))
+    end
+    matched.should eq(%w[/admin /api/x])
+  end
+
+  it "applies the rules a generic handler declares in a class method to a subclass" do
+    ConfiguredGuard(Float64).protect(["/admin"])
+    guarded(ConfiguredChildGuard.new).should eq(["GET /admin", "POST /admin"])
+  end
+
+  it "takes the method of a rule in any case" do
+    guarded(ConfiguredGuard.new("admin", ["/admin", "/api/*"], "post")).should eq(["POST /admin", "POST /api/x", "POST /api/login"])
+  end
+
+  it "matches a param and a glob in the path of a prefix rule" do
+    handler = ConfiguredGuard.new(1, ["/users/:id/*", "/users/:name/posts/*"])
+    use handler
+    get("/*path") { "open" }
+
+    guarded = %w[/users /users/1 /users/1/edit /users/1/posts/2 /other].select do |path|
+      call_request_on_app(HTTP::Request.new("GET", path)).body == handler.class.name
+    end
+    guarded.should eq(%w[/users/1 /users/1/edit /users/1/posts/2])
+  end
+
+  it "raises for a rule that does not start with a slash" do
+    {"admin", "admin/*", ""}.each do |path|
+      expect_raises(Kemal::Exceptions::InvalidPathStartException, %(only "#{path}")) do
+        ConfiguredGuard.new(true, [path])
+      end
+    end
+  end
+
+  it "leaves the constants of the app visible in a handler" do
+    guarded(ConstantGuard.new).should eq(["GET /own"])
+  end
+
+  {ModuleGuard, MixedInFirstGuard, MixedInLastGuard}.each do |guard|
+    it "applies the rules of a module that includes HandlerInterface with #{guard}" do
+      guarded(guard.new).should eq(["GET /admin", "POST /admin"])
+    end
+  end
+
+  {ModuleOwnGuard, ModuleOwnChildGuard}.each do |guard|
+    it "prefers a class's own rules over its module's with #{guard}" do
+      guarded(guard.new).should eq(["GET /own"])
+    end
+  end
+
+  {RepeatedGuard, RepeatedChildGuard}.each do |guard|
+    it "adds up the rules of repeated declarations with #{guard}" do
+      guarded(guard.new).should eq(["GET /admin", "POST /admin", "GET /own"])
+    end
   end
 end

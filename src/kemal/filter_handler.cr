@@ -269,7 +269,7 @@ module Kemal
     end
 
     private def halted?(type : Symbol, context : HTTP::Server::Context) : Bool
-      type == :before && context.response.closed?
+      type == :before && context.response.answered?
     end
 
     private def radix_path(key : String, path : String)

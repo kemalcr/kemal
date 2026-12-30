@@ -1,6 +1,31 @@
 require "./spec_helper"
 
 describe "Response Helpers" do
+  describe "#closed? and #answered?" do
+    it "are true once the response is closed, until it is reset" do
+      response = HTTP::Server::Response.new(IO::Memory.new)
+      {response.closed?, response.answered?}.should eq({false, false})
+      response.close
+      {response.closed?, response.answered?}.should eq({true, true})
+      response.reset
+      {response.closed?, response.answered?}.should eq({false, false})
+    end
+
+    it "see an output that middleware closed" do
+      response = HTTP::Server::Response.new(IO::Memory.new)
+      response.output = IO::Memory.new.tap(&.close)
+      {response.closed?, response.answered?}.should eq({true, true})
+    end
+
+    it "see the original output closed under a wrapper" do
+      response = HTTP::Server::Response.new(IO::Memory.new)
+      original = response.output
+      response.output = IO::Memory.new
+      original.close
+      {response.closed?, response.answered?}.should eq({true, true})
+    end
+  end
+
   describe "#json" do
     it "sets content-type to application/json" do
       get "/json-test" do |env|

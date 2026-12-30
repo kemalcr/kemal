@@ -14,7 +14,7 @@ module Kemal
       # A `before_all` filter that already answered - a `halt` with 401 - leaves
       # nothing to upgrade. The stdlib handler would try anyway, hit the closed
       # response and raise; the client had its answer, the log got a spurious error.
-      return if context.response.closed?
+      return if context.response.answered?
       unless context.request.method == "GET"
         # A `POST` with upgrade headers is still a `POST`. When an HTTP route serves
         # that method on this path, it is the route's request, not a handshake gone

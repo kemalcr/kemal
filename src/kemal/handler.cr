@@ -1,4 +1,91 @@
 module Kemal
+  # :nodoc:
+  # The `only` or the `exclude` rules one class or module declared, and where to
+  # look when it declared none.
+  #
+  # It is not in `HandlerInterface`, where its name would hide a constant of the
+  # app from every handler.
+  class HandlerRules
+    # A path ending in `/*`. A `:param` or a `*glob` before that is matched the way
+    # routes are, by a tree of its own: rules in a shared one can refuse each other.
+    struct Prefix
+      @tree : Radix::Tree(Bool)?
+
+      def initialize(@method : String, @path : String)
+        if @path.includes?(':') || @path.includes?('*')
+          @tree = Radix::Tree(Bool).new.tap(&.add("#{@path}/*", true))
+        end
+      end
+
+      def match?(verb : String, path : String) : Bool
+        return false unless @method == HandlerInterface::ALL_METHODS || @method == verb
+
+        (tree = @tree) ? tree.find(path).found? : Utils.matches_path_prefix?(@path, path)
+      end
+    end
+
+    @modules = [] of HandlerRules
+    # class_name => prefixes — grouped to avoid scanning other handlers' rules
+    @prefixes = {} of String => Array(Prefix)
+
+    def initialize(@class_name : String, @tree : Radix::Tree(String), @superclass : HandlerRules? = nil)
+    end
+
+    # Adds what `only` or `exclude`, the *kind*, declares in *class_name*.
+    def add(kind : String, class_name : String, paths, method : String) : Nil
+      method = method.upcase
+      # Set for an empty list as well, which declares that there are no rules.
+      prefixes = @prefixes[class_name] ||= [] of Prefix
+      paths.each do |path|
+        unless path.starts_with?('/') || path.starts_with?('*')
+          raise Exceptions::InvalidPathStartException.new(kind, path)
+        end
+
+        if path.ends_with?("/*")
+          # Keep the public method marker (`"*"` / `"GET"` / …) for prefix rules;
+          # only exact-route radix keys need the glob-safe sentinel.
+          prefixes << Prefix.new(method, path[0...-2])
+        else
+          @tree.add "#{class_name}/#{HandlerInterface.radix_method(method)}#{path}", "/#{method}#{path}"
+        end
+      end
+    end
+
+    # The rules of a module stand in for missing ones before those of the
+    # superclass do, the module included last first.
+    def include(rules : HandlerRules) : Nil
+      @modules.unshift rules
+    end
+
+    # The rules to go by: these if there are any, else the nearest inherited ones.
+    def effective : HandlerRules?
+      return self unless @tree.root.placeholder? && @prefixes.empty?
+
+      @modules.each do |rules|
+        if found = rules.effective
+          return found
+        end
+      end
+      @superclass.try &.effective
+    end
+
+    # Rules a generic class declares in its body are filed under `Guard(T)`, those
+    # it declares in a method under `Guard(String)`: *name* is that of the class of
+    # the handler, *ancestors* are those of the generic classes it inherits from.
+    def match?(verb : String, path : String, name : String, ancestors : Array(String)?) : Bool
+      return true if match_name?(@class_name, verb, path)
+      return true if name != @class_name && @prefixes.has_key?(name) && match_name?(name, verb, path)
+
+      ancestors.try(&.any? { |ancestor| @prefixes.has_key?(ancestor) && match_name?(ancestor, verb, path) }) || false
+    end
+
+    private def match_name?(name : String, verb : String, path : String) : Bool
+      return true if @tree.find("#{name}/#{HandlerInterface.radix_method(verb)}#{path}").found?
+
+      @prefixes[name]?.try(&.any?(&.match?(verb, path))) || false
+    end
+  end
+
   # Kemal::HandlerInterface provides helpful methods for use in middleware creation
   #
   # More specifically, `only`, `only_match?`, `exclude`, `exclude_match?`
@@ -14,6 +101,19 @@ module Kemal
   #
   # For middleware that should run for an entire path subtree on every method,
   # prefer `use "/admin", MyHandler.new` instead of `only`.
+  #
+  # A subclass goes by the rules of its superclass until it declares its own:
+  # an `only` of its own replaces the inherited `only` rules, an `exclude` the
+  # inherited `exclude` rules. `exclude [] of String` drops the inherited ones.
+  #
+  # NOTE: A module that includes this one brings along its `call`, which only hands
+  # the request on. A handler that mixes such a module in has to define `call`
+  # itself, or the one of its superclass does not run.
+  #
+  # NOTE: On older Crystal, seen on 1.16 to 1.19 and not on 1.22, the `call` of a
+  # generic handler, such as `class RoleGuard(T) < Kemal::Handler`, does not run:
+  # every request passes it. Define `call` in a superclass that is not generic, or `use` a subclass that is
+  # not, as in `class AdminGuard < RoleGuard(Symbol)`.
   #
   # To use, simply `include` it within your type.
   #
@@ -32,11 +132,78 @@ module Kemal
     ALL_METHODS_KEY = "__ALL__"
 
     macro included
-      @@only_routes_tree = Radix::Tree(String).new
-      @@exclude_routes_tree = Radix::Tree(String).new
-      # class_name => [{method, prefix}, ...] — grouped to avoid scanning other handlers' rules
-      @@only_path_prefixes = {} of String => Array({String, String})
-      @@exclude_path_prefixes = {} of String => Array({String, String})
+      __setup_handler_rules
+    end
+
+    # :nodoc:
+    # Assigning the class variables again in a class that has them crashes, so a
+    # class that gets the interface a second time, from a module it mixes in, is
+    # left alone.
+    macro __setup_handler_rules
+      {% id = @type.name(generic_args: false).gsub(/::/, "__") %}
+      {% unless @type.constants.map(&.stringify).includes?("KEMAL_ONLY_RULES_#{id}") %}
+        @@only_routes_tree = Radix::Tree(String).new
+        @@exclude_routes_tree = Radix::Tree(String).new
+
+        __declare_handler_rules
+
+        {% if @type.module? %}
+          macro included
+            __setup_handler_rules
+            __include_handler_rules({{ id }})
+          end
+        {% else %}
+          macro inherited
+            __declare_handler_rules(true)
+          end
+        {% end %}
+      {% end %}
+    end
+
+    # :nodoc:
+    # Gives the class its rules, linked to those of its superclass. A subclass used
+    # to go by its own class variables alone, so `class AdminAuth < Auth` had no
+    # rules and let every request past the `only` of `Auth`.
+    #
+    # The constants carry the name of the class so that the one of the superclass
+    # can be told from its own; the full path to the superclass would not do, a
+    # `private` one has none. Shards such as kemal-basic-auth add to the trees
+    # themselves, under `"Class/METHOD/path"` keys, so both have to stay as they are.
+    macro __declare_handler_rules(inherited = false)
+      {% id = @type.name(generic_args: false).gsub(/::/, "__") %}
+      {% for kind in %w[only exclude] %}
+        # :nodoc:
+        KEMAL_{{ kind.upcase.id }}_RULES_{{ id }} = ::Kemal::HandlerRules.new(
+          {{ @type.stringify.gsub(/\*/, "") }}, @@{{ kind.id }}_routes_tree,
+          {% if inherited %} KEMAL_{{ kind.upcase.id }}_RULES_{{ @type.superclass.name(generic_args: false).gsub(/::/, "__") }} {% end %}
+        )
+
+        # :nodoc:
+        def self.__{{ kind.id }}_rules : ::Kemal::HandlerRules
+          KEMAL_{{ kind.upcase.id }}_RULES_{{ id }}
+        end
+
+        private def __{{ kind.id }}_rules : ::Kemal::HandlerRules
+          KEMAL_{{ kind.upcase.id }}_RULES_{{ id }}
+        end
+      {% end %}
+
+      # :nodoc:
+      # `Guard(String)`, not `Guard(T)`, in a generic class.
+      def self.__handler_rules_name : String
+        \{{ @type.stringify }}
+      end
+
+      private def __handler_rules_name : String
+        self.class.__handler_rules_name
+      end
+    end
+
+    # :nodoc:
+    macro __include_handler_rules(module_id)
+      {% id = @type.name(generic_args: false).gsub(/::/, "__") %}
+      KEMAL_ONLY_RULES_{{ id }}.include KEMAL_ONLY_RULES_{{ module_id }}
+      KEMAL_EXCLUDE_RULES_{{ id }}.include KEMAL_EXCLUDE_RULES_{{ module_id }}
     end
 
     # :nodoc:
@@ -56,11 +223,14 @@ module Kemal
     # only ["/admin"], "*"    # any method, exact /admin
     # only ["/admin/*"], "*"  # any method under /admin
     # ```
+    #
+    # Raises `Kemal::Exceptions::InvalidPathStartException` for a path that does not
+    # start with `/`, which would match no request.
     macro only(paths, method = "GET")
-      ::Kemal::HandlerInterface.__add_handler_routes({{ @type.stringify }}, {{ paths }}, {{ method }}, @@only_routes_tree, @@only_path_prefixes)
+      __add_handler_rules("only", {{ paths }}, {{ method }})
     end
 
-    # Excludes the handler from the given paths.
+    # Excludes the handler from the given paths, in the same form as for `only`.
     #
     # Defaults to exact path match for `GET` only. Use `"*"` as *method* to
     # match all HTTP methods. Paths ending with `"/*"` match that prefix.
@@ -70,25 +240,18 @@ module Kemal
     # exclude ["/assets/*"], "*"
     # ```
     macro exclude(paths, method = "GET")
-      ::Kemal::HandlerInterface.__add_handler_routes({{ @type.stringify }}, {{ paths }}, {{ method }}, @@exclude_routes_tree, @@exclude_path_prefixes)
+      __add_handler_rules("exclude", {{ paths }}, {{ method }})
     end
 
     # :nodoc:
-    macro __add_handler_routes(class_name, paths, method, tree, prefixes)
-      %class_name = {{ class_name }}
-      %method = {{ method }}
-      %radix_method = ::Kemal::HandlerInterface.radix_method(%method)
-      %class_name_method = "#{%class_name}/#{%radix_method}"
-      ({{ paths }}).each do |path|
-        if path.ends_with?("/*")
-          %prefix = path[0...-2]
-          # Keep the public method marker (`"*"` / `"GET"` / …) for prefix rules;
-          # only exact-route radix keys need the glob-safe sentinel.
-          ({{ prefixes }}[%class_name] ||= [] of {String, String}) << { %method, %prefix }
-        else
-          {{ tree }}.add %class_name_method + path, '/' + %method + path
-        end
-      end
+    # In a method the rules are those of the class it runs for, which may be a
+    # subclass.
+    macro __add_handler_rules(kind, paths, method)
+      {% if @def %}
+        __{{ kind.id }}_rules.add({{ kind }}, __handler_rules_name, {{ paths }}, {{ method }})
+      {% else %}
+        KEMAL_{{ kind.upcase.id }}_RULES_{{ @type.name(generic_args: false).gsub(/::/, "__") }}.add({{ kind }}, {{ @type.stringify.gsub(/\*/, "") }}, {{ paths }}, {{ method }})
+      {% end %}
     end
 
     def call(context : HTTP::Server::Context)
@@ -113,7 +276,7 @@ module Kemal
     # end
     # ```
     def only_match?(env : HTTP::Server::Context)
-      matches_scoped_routes?(env, @@only_routes_tree, @@only_path_prefixes)
+      matches_scoped_routes?(env, __only_rules)
     end
 
     # Processes the path based on `exclude` paths which is a `Array(String)`.
@@ -134,10 +297,10 @@ module Kemal
     # end
     # ```
     def exclude_match?(env : HTTP::Server::Context)
-      matches_scoped_routes?(env, @@exclude_routes_tree, @@exclude_path_prefixes)
+      matches_scoped_routes?(env, __exclude_rules)
     end
 
-    private def matches_scoped_routes?(env : HTTP::Server::Context, tree : Radix::Tree(String), prefixes : Hash(String, Array({String, String}))) : Bool
+    private def matches_scoped_routes?(env : HTTP::Server::Context, declared : HandlerRules) : Bool
       path = env.request.path
       method = env.request.method
 
@@ -149,9 +312,11 @@ module Kemal
       # `Kemal::RouteHandler` refuses it with a 400 further down the chain.
       return false unless Utils.routable?(method, path)
 
-      return true if tree.find(radix_path(ALL_METHODS_KEY, path)).found?
+      return false unless rules = declared.effective
 
-      return true if matches_verb?(tree, prefixes, method, path)
+      name = __handler_rules_name
+      ancestors = __generic_ancestor_names
+      return true if rules.match?(ALL_METHODS, path, name, ancestors) || rules.match?(method, path, name, ancestors)
 
       # A `HEAD` request with no `HEAD` route of its own runs the `GET` handler, so
       # a rule scoped to `GET` has to match it too - scoping on the request method
@@ -159,25 +324,17 @@ module Kemal
       # behind. Rules scoped to `HEAD` keep matching, and verbs that carry their
       # own handler are untouched: a `POST` rule still ignores `HEAD`.
       route_method = env.effective_route_method
-      return true if route_method != method && matches_verb?(tree, prefixes, route_method, path)
-
-      false
+      route_method != method && rules.match?(route_method, path, name, ancestors)
     end
 
-    private def matches_verb?(tree : Radix::Tree(String), prefixes : Hash(String, Array({String, String})), verb : String, path : String) : Bool
-      return true if tree.find(radix_path(verb, path)).found?
-
-      if rules = prefixes[self.class.to_s]?
-        return true if rules.any? do |(rule_method, prefix)|
-                         (rule_method == ALL_METHODS || rule_method == verb) && Utils.matches_path_prefix?(prefix, path)
-                       end
-      end
-
-      false
-    end
-
-    private def radix_path(method : String, path : String)
-      "#{self.class}/#{method}#{path}"
+    # See `HandlerRules#match?`. `nil` spares other handlers the allocation.
+    private def __generic_ancestor_names : Array(String)?
+      {% begin %}
+        {% names = @type.ancestors.reject(&.type_vars.empty?).map(&.stringify) %}
+        {% unless names.empty? %}
+          {{ names }}
+        {% end %}
+      {% end %}
     end
   end
 
