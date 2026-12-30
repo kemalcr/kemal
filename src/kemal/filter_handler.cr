@@ -48,31 +48,37 @@ module Kemal
       @literal : String
       @prefix : String
       @terminal_param : Bool
+      @match_full_key : Bool
 
-      def initialize(key : String, @blocks : Array(FilterBlock))
+      def initialize(key : String, @path : String, @blocks : Array(FilterBlock))
         @tree = Radix::Tree(Bool).new
         @tree.add key, true
         marker = key.byte_index(/[:*]/) || key.bytesize
-        @literal = key.byte_slice(0, marker)
+        # Only the request path varies within a verb/type bucket. A custom
+        # verb containing a Radix marker still needs the entire key.
+        offset = key.bytesize - @path.bytesize
+        @match_full_key = marker < offset
+        @literal = @match_full_key ? "" : key.byte_slice(offset, marker - offset)
         @prefix = @literal.rchop('/')
         @terminal_param = @tree.root.named? && !key.byte_index('/', marker)
       end
 
-      def matches?(key : String) : Bool
-        return false unless key.starts_with?(@prefix)
+      def matches?(path : String, &) : Bool
+        return @tree.find(yield).found? if @match_full_key
+        return false unless path.starts_with?(@prefix)
 
         # A single-key tree has no competing routes. Only the match matters,
         # so skip building unused Radix params for these unambiguous hits.
-        return true if key == @tree.root.key
-        if key.starts_with?(@literal)
+        return true if path == @path
+        if path.starts_with?(@literal)
           return true if @tree.root.glob?
-          if @terminal_param && key.bytesize > @literal.bytesize
-            return true unless key.byte_index('/', @literal.bytesize)
+          if @terminal_param && path.bytesize > @literal.bytesize
+            return true unless path.byte_index('/', @literal.bytesize)
           end
         end
 
         # Leave empty segments, trailing slashes and compound patterns to Radix.
-        @tree.find(key).found?
+        @tree.find(yield).found?
       end
     end
 
@@ -191,7 +197,7 @@ module Kemal
         filters << filter
       else
         filters = [filter]
-        (@path_filters[filter_key] ||= [] of PathFilter) << PathFilter.new(key, filters)
+        (@path_filters[filter_key] ||= [] of PathFilter) << PathFilter.new(key, path, filters)
         @exact_filters[key] = filters
       end
     end
@@ -261,13 +267,13 @@ module Kemal
         run_filters(global_filters, type, context)
       end
 
-      # Without path filters for this verb/type - only `before_all` and friends,
-      # say - skip the radix key allocation and the lookups altogether.
+      # Share one full key across the filters that need the Radix fallback.
+      # Simple matches and prefix misses only inspect the path.
       if path_trees = @path_filters[key]?
-        radix_key = radix_path(key, path)
+        radix_key = nil
         ran = nil
         path_trees.each do |filter|
-          next unless filter.matches?(radix_key)
+          next unless filter.matches?(path) { radix_key ||= radix_path(key, path) }
 
           filter.blocks.each do |block|
             return if halted?(type, context)

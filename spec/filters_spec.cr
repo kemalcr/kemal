@@ -486,6 +486,31 @@ describe "Kemal::FilterHandler" do
       end
     end
 
+    it "keeps filter order when simple matches and Radix lookups overlap" do
+      calls = [] of String
+      before_get "/items/:id/parts/:part" { calls << "first" }
+      before_get "/items/*" { calls << "glob" }
+      before_get "/items/:id/parts/*rest" { calls << "last" }
+      get "/items/:id/parts/:part" { |env| env.params.url["part"] }
+
+      response = call_request_on_app(HTTP::Request.new("GET", "/items/42/parts/a%2Fb"))
+      calls.should eq(%w[first glob last])
+      response.body.should eq("a/b")
+    end
+
+    it "preserves full Radix keys when a custom verb contains a marker" do
+      handler = Kemal::FilterHandler.new
+      ran = false
+      handler.before("X*READ", "/items/:id") { ran = true }
+      Kemal::RouteHandler::INSTANCE.add_route("X*READ", "/other") { "ok" }
+      request = HTTP::Request.new("X*READ", "/other")
+      handler.call(HTTP::Server::Context.new(request, HTTP::Server::Response.new(IO::Memory.new)))
+
+      tree = Radix::Tree(Bool).new
+      tree.add "/before/X*READ//items/:id", true
+      ran.should eq(tree.find("/before/X*READ//other").found?)
+    end
+
     it "runs a filter path whose key the shared tree split" do
       calls = [] of String
       before_get "/users/:id" { calls << "user" }
