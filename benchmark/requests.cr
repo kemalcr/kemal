@@ -1,4 +1,5 @@
 # Run with `crystal run --release benchmark/requests.cr`.
+# Add `-Dbench_global_filter` or `-Dbench_path_filter` to measure filter dispatch.
 # Measure the handler chain without socket I/O or a load generator.
 require "../src/kemal"
 
@@ -10,6 +11,18 @@ get "/plain" { "OK" }
 get "/items/:id" { |env| env.params.url["id"] }
 get "/search" { |env| env.params.query["q"] }
 post "/json" { |env| env.params.json["value"].as(String) }
+
+# Compiling a filter registers FilterHandler, even if a runtime branch never
+# runs. Keep the default benchmark free of that middleware.
+{% if flag?(:bench_global_filter) %}
+  before_all do |env|
+    env.response.headers["X-Example"] = "ok"
+  end
+{% elsif flag?(:bench_path_filter) %}
+  before_get "/items/:id" do |env|
+    env.response.headers["X-Example"] = "ok"
+  end
+{% end %}
 
 Kemal.config.setup
 handler = HTTP::Server.build_middleware(Kemal.config.handlers)
@@ -30,6 +43,12 @@ def measure(handler, path, &)
       end
     end
     bytes = GC.stats.total_bytes - allocated
+    {% if flag?(:bench_global_filter) %}
+      raise "global filter did not run" unless response.headers["X-Example"]? == "ok"
+    {% elsif flag?(:bench_path_filter) %}
+      filtered = response.headers["X-Example"]? == "ok"
+      raise "unexpected path filter match" unless filtered == (path == "GET /items/:id")
+    {% end %}
     next if count == 10_000
 
     printf "%-20s %8.1f ns/req %8.1f B/req\n", path, elapsed.total_nanoseconds / count, bytes / count

@@ -1,6 +1,13 @@
 require "./spec_helper"
 
 describe "Kemal::FilterHandler" do
+  it "preserves filter keys for built-in and custom methods" do
+    (FILTER_METHODS.map(&.upcase) + %w[HEAD PROPFIND get]).each do |verb|
+      Kemal::FilterHandler.filter_key(verb, :before).should eq("before/#{verb}")
+      Kemal::FilterHandler.filter_key(verb, :after).should eq("after/#{verb}")
+    end
+  end
+
   it "handles with upcased 'POST'" do
     filter_handler = Kemal::FilterHandler.new
     filter_handler._add_route_filter("POST", "*", :before) do |env|

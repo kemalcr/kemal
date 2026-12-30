@@ -142,19 +142,18 @@ module Kemal
     def _add_route_filter(verb : String, path, type, filter : FilterBlock)
       register
 
+      filter_key = FilterHandler.filter_key(verb, type)
       if WILDCARD_PATHS.includes?(path)
-        key = FilterHandler.filter_key(verb, type)
-
-        if filters = @global_filters[key]?
+        if filters = @global_filters[filter_key]?
           filters << filter
         else
-          @global_filters[key] = [filter]
+          @global_filters[filter_key] = [filter]
         end
 
         return
       end
 
-      key = radix_path(verb, path, type)
+      key = radix_path(filter_key, path)
 
       if filters = @exact_filters[key]?
         filters << filter
@@ -163,7 +162,7 @@ module Kemal
         path_tree = Radix::Tree(Array(FilterBlock)).new
         path_tree.add key, filters
         prefix = key[0, key.index(/[:*]/) || key.size].rchop('/')
-        (@path_filters[FilterHandler.filter_key(verb, type)] ||= [] of {String, Radix::Tree(Array(FilterBlock))}) << {prefix, path_tree}
+        (@path_filters[filter_key] ||= [] of {String, Radix::Tree(Array(FilterBlock))}) << {prefix, path_tree}
         @exact_filters[key] = filters
       end
     end
@@ -236,7 +235,7 @@ module Kemal
       # Without path filters for this verb/type - only `before_all` and friends,
       # say - skip the radix key allocation and the lookups altogether.
       if path_trees = @path_filters[key]?
-        radix_key = radix_path(verb, path, type)
+        radix_key = radix_path(key, path)
         ran = nil
         path_trees.each do |prefix, path_tree|
           next unless radix_key.starts_with?(prefix)
@@ -273,12 +272,20 @@ module Kemal
       type == :before && context.response.closed?
     end
 
-    private def radix_path(verb : String?, path : String, type : Symbol)
-      "/#{type}/#{verb}/#{path}"
+    private def radix_path(key : String, path : String)
+      "/#{key}/#{path}"
     end
 
     # :nodoc:
     def self.filter_key(verb : String?, type : Symbol) : String
+      # Dispatch looks up ALL and the request method both before and after the
+      # route. Reuse literal keys for these lookups without caching custom verbs.
+      {% for method in FILTER_METHODS + ["head"] %}
+        if verb == {{ method.upcase }}
+          return {{ "before/" + method.upcase }} if type == :before
+          return {{ "after/" + method.upcase }} if type == :after
+        end
+      {% end %}
       "#{type}/#{verb}"
     end
 
