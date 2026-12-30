@@ -260,6 +260,16 @@ module Kemal
     end
 
     private def read_body_with_limit(io : IO, limit : Int32 = Kemal.config.max_request_body_size) : String
+      # A fixed-length body may already fit in the connection buffer.
+      # Copy it before advancing the IO, which can invalidate the peeked slice.
+      if io.is_a?(IO::Sized) && io.read_remaining <= limit
+        if (bytes = io.peek) && bytes.size == io.read_remaining
+          body = String.new(bytes)
+          io.skip(bytes.size)
+          return body
+        end
+      end
+
       String.build do |str|
         bytes_read = IO.copy(io, str, limit + 1)
         if bytes_read > limit

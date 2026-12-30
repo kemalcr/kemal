@@ -1,5 +1,12 @@
 require "./spec_helper"
 
+private class PartialPeekBody < IO::Memory
+  def peek : Bytes
+    bytes = super
+    bytes.empty? ? bytes : bytes[0, 1]
+  end
+end
+
 def multipart_request(body : String, boundary = "AaB03x")
   headers = HTTP::Headers{
     "Content-Type"      => "multipart/form-data; boundary=#{boundary}",
@@ -276,6 +283,37 @@ describe "ParamParser" do
   end
 
   describe "raw_body" do
+    it "copies a buffered body and leaves the next request untouched" do
+      bytes = "abcdefnext".to_slice.dup
+      input = IO::Memory.new(bytes)
+      body = IO::Sized.new(input, 6)
+      Kemal.config.max_request_body_size = 6
+      parser = Kemal::ParamParser.new(HTTP::Request.new("POST", "/", body: body))
+
+      parser.raw_body.should eq("abcdef")
+      body.read_remaining.should eq(0)
+      input.gets_to_end.should eq("next")
+      bytes.fill(0_u8)
+      parser.raw_body.should eq("abcdef")
+    end
+
+    it "reads the whole fixed-length body when only a prefix is buffered" do
+      input = PartialPeekBody.new("abcdefnext")
+      body = IO::Sized.new(input, 6)
+      parser = Kemal::ParamParser.new(HTTP::Request.new("POST", "/", body: body))
+
+      parser.raw_body.should eq("abcdef")
+      input.gets_to_end.should eq("next")
+    end
+
+    it "applies the body limit even when all bytes are buffered" do
+      Kemal.config.max_request_body_size = 5
+      body = IO::Sized.new(IO::Memory.new("abcdef"), 6)
+      parser = Kemal::ParamParser.new(HTTP::Request.new("POST", "/", body: body))
+
+      expect_raises(Kemal::Exceptions::PayloadTooLarge) { parser.raw_body }
+    end
+
     it "returns raw body for url-encoded form" do
       request = HTTP::Request.new(
         "POST",
@@ -368,6 +406,15 @@ describe "ParamParser" do
   end
 
   context "JSON media types" do
+    it "keeps the buffered body available after parsing JSON" do
+      data = %({"name":"Kemal","nested":{"key":3}})
+      body = IO::Sized.new(IO::Memory.new(data), data.bytesize)
+      request = HTTP::Request.new("POST", "/", HTTP::Headers{"Content-Type" => "application/json"}, body)
+      parser = Kemal::ParamParser.new(request)
+      parser.json["nested"].as(Hash(String, JSON::Any))["key"].as_i.should eq(3)
+      parser.raw_body.should eq(data)
+    end
+
     it "parses a structured-syntax +json type" do
       # RFC 6839: `application/vnd.api+json`, `application/ld+json`, ... are JSON.
       Kemal::ParamParser.new(json_request("application/vnd.api+json")).json["id"].should eq(7)

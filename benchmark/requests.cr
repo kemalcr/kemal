@@ -11,6 +11,7 @@ get "/plain" { "OK" }
 get "/items/:id" { |env| env.params.url["id"] }
 get "/search" { |env| env.params.query["q"] }
 post "/json" { |env| env.params.json["value"].as(String) }
+post("/raw", &.params.raw_body)
 
 # Compiling a filter registers FilterHandler, even if a runtime branch never
 # runs. Keep the default benchmark free of that middleware.
@@ -34,10 +35,10 @@ def measure(handler, path, &)
     GC.collect
     allocated = GC.stats.total_bytes
     elapsed = Time.measure do
-      count.times do
+      count.times do |i|
         output.clear
         response.reset
-        handler.call(HTTP::Server::Context.new(yield, response))
+        handler.call(HTTP::Server::Context.new((yield i), response))
         response.close
         raise "unexpected response" unless response.status.ok? && output.to_slice[-2, 2] == "OK".to_slice
       end
@@ -47,7 +48,7 @@ def measure(handler, path, &)
       raise "global filter did not run" unless response.headers["X-Example"]? == "ok"
     {% elsif flag?(:bench_path_filter) %}
       filtered = response.headers["X-Example"]? == "ok"
-      raise "unexpected path filter match" unless filtered == (path == "GET /items/:id")
+      raise "unexpected path filter match" unless filtered == path.starts_with?("GET /items/")
     {% end %}
     next if count == 10_000
 
@@ -60,4 +61,14 @@ measure(handler, "GET /items/:id") { HTTP::Request.new("GET", "/items/OK") }
 measure(handler, "GET /search") { HTTP::Request.new("GET", "/search?q=OK&limit=10") }
 measure(handler, "POST /json") do
   HTTP::Request.new("POST", "/json", HTTP::Headers{"Content-Type" => "application/json; charset=utf-8"}, %({"value":"OK"}))
+end
+
+# Cycle through more paths than fit in the route cache.
+paths = Array.new(8192) { |i| "/items/#{i}OK" }
+measure(handler, "GET /items/ (8K IDs)") { |i| HTTP::Request.new("GET", paths[i % paths.size]) }
+
+# Model a complete fixed-length request body in the connection buffer.
+data = "a" * 1498 + "OK"
+measure(handler, "POST /raw (1500 B)") do
+  HTTP::Request.new("POST", "/raw", body: IO::Sized.new(IO::Memory.new(data), data.bytesize))
 end
