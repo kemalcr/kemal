@@ -26,6 +26,21 @@ def multipart_files_body(names : Enumerable(String), boundary = "AaB03x")
 end
 
 describe "ParamParser" do
+  it "retains edits to each parameter collection across repeated reads" do
+    parser = Kemal::ParamParser.new(json_request("application/json"), {"id" => "%2520"})
+
+    parser.url["id"].should eq("%20")
+    parser.query["q"] = "changed"
+    parser.body["field"] = "added"
+    parser.json["id"] = 42_i64
+
+    parser.url["id"].should eq("%20")
+    parser.query["q"].should eq("changed")
+    parser.body["field"].should eq("added")
+    parser.json["id"].should eq(42)
+    parser.raw_body.should eq(%({"id": 7}))
+  end
+
   it "parses query params" do
     Route.new "POST", "/" do |env|
       hasan = env.params.query["hasan"]
@@ -611,6 +626,21 @@ describe "ParamParser" do
   end
 
   context "all_files" do
+    it "shares one multipart parse between grouped uploads, single uploads and fields" do
+      parser = Kemal::ParamParser.new(multipart_request(multipart_files_body(%w[docs[] photo docs[]])))
+
+      docs = parser.all_files["docs[]"]
+      docs.map(&.filename).should eq(%w[f0.txt f2.txt])
+      photo = parser.files["photo"]
+      photo.filename.should eq("f1.txt")
+      parser.body.empty?.should be_true
+      parser.all_files["docs[]"].should be(docs)
+      parser.cleanup_temporary_files
+      (docs + [photo]).each { |upload| File.exists?(upload.path).should be_false }
+    ensure
+      parser.try &.cleanup_temporary_files
+    end
+
     it "parses the body on first access" do
       boundary = "AaB03x"
       body = <<-MULTIPART

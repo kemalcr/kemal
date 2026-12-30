@@ -35,6 +35,19 @@ describe "Context" do
   end
 
   context "storage" do
+    it "distinguishes a missing key from a stored nil and isolates requests" do
+      first = HTTP::Server::Context.new(HTTP::Request.new("GET", "/"), HTTP::Server::Response.new(IO::Memory.new))
+      second = HTTP::Server::Context.new(HTTP::Request.new("GET", "/"), HTTP::Server::Response.new(IO::Memory.new))
+
+      first.get?("key").should be_nil
+      expect_raises(KeyError) { first.get("key") }
+      first.set("key", nil)
+      first.get("key").should be_nil
+      first.set("key", false)
+      first.get?("key").should be_false
+      second.get?("key").should be_nil
+    end
+
     it "can store primitive types" do
       before_get "/" do |env|
         env.set "before_get", "Kemal"
@@ -103,6 +116,17 @@ describe "Context" do
       context.get?("non_existent_key").should be_nil
       context.get?("another_non_existent_key").should be_nil
     end
+  end
+
+  it "uses the matching WebSocket params when an HTTP route shares the path" do
+    get "/chat/:id" { "ok" }
+    ws "/chat/:room" { |_, _| }
+    request = HTTP::Request.new("GET", "/chat/hello%20world")
+    context = HTTP::Server::Context.new(request, HTTP::Server::Response.new(IO::Memory.new))
+
+    context.params.url.should eq({"room" => "hello world"})
+    context.ws_route_found?.should be_true
+    context.ws_route_lookup.params["room"].should eq("hello%20world")
   end
 
   context "route cache invalidation" do
