@@ -66,6 +66,26 @@ describe Kemal::EventStream do
     client_response.body.should eq("data: line one\ndata: line two\n\n")
   end
 
+  it "emits a data field for empty data so the client dispatches the event" do
+    sse "/events" do |stream, _|
+      stream.send("")
+    end
+
+    request = HTTP::Request.new("GET", "/events")
+    client_response = call_request_on_app(request)
+    client_response.body.should eq("data: \n\n")
+  end
+
+  it "keeps a trailing newline in data" do
+    sse "/events" do |stream, _|
+      stream.send("line one\n")
+    end
+
+    request = HTTP::Request.new("GET", "/events")
+    client_response = call_request_on_app(request)
+    client_response.body.should eq("data: line one\ndata: \n\n")
+  end
+
   it "rejects LF, CR, and CRLF in event names" do
     {"tick\ndata: x", "tick\rdata: x", "tick\r\ndata: x"}.each do |event|
       io = IO::Memory.new
