@@ -33,6 +33,7 @@ def measure(handler, path, &)
   response = HTTP::Server::Response.new(output)
   [10_000, 300_000].each do |count|
     GC.collect
+    collections = GC.prof_stats.gc_no
     allocated = GC.stats.total_bytes
     elapsed = Time.measure do
       count.times do |i|
@@ -44,6 +45,7 @@ def measure(handler, path, &)
       end
     end
     bytes = GC.stats.total_bytes - allocated
+    cycles = GC.prof_stats.gc_no - collections
     {% if flag?(:bench_global_filter) %}
       raise "global filter did not run" unless response.headers["X-Example"]? == "ok"
     {% elsif flag?(:bench_path_filter) %}
@@ -52,7 +54,7 @@ def measure(handler, path, &)
     {% end %}
     next if count == 10_000
 
-    printf "%-20s %8.1f ns/req %8.1f B/req\n", path, elapsed.total_nanoseconds / count, bytes / count
+    printf "%-22s %8.1f ns/req %8.1f B/req %5d GCs per %d requests\n", path, elapsed.total_nanoseconds / count, bytes / count, cycles, count
   end
 end
 
@@ -66,6 +68,9 @@ end
 # Cycle through more paths than fit in the route cache.
 paths = Array.new(8192) { |i| "/items/#{i}OK" }
 measure(handler, "GET /items/ (8K IDs)") { |i| HTTP::Request.new("GET", paths[i % paths.size]) }
+
+# Switch back to a reusable working set after the high-cardinality traffic.
+measure(handler, "GET /items/ (256 IDs)") { |i| HTTP::Request.new("GET", paths[i % 256]) }
 
 # Model a complete fixed-length request body in the connection buffer.
 data = "a" * 1498 + "OK"
