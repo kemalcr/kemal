@@ -856,6 +856,34 @@ describe "Kemal::RouteHandler" do
     end
 
     describe "#allowed_methods" do
+      it "keeps Allow order separate from route registration order" do
+        handler = Kemal::RouteHandler.new
+        %w[HEAD PATCH POST].each do |method|
+          handler.add_route(method, "/items/:id") { "ok" }
+        end
+
+        handler.allowed_methods("/items/1").should eq(%w[POST PATCH HEAD])
+        handler.add_route("GET", "/items/:id") { "ok" }
+        handler.allowed_methods("/items/2").should eq(%w[GET HEAD POST PATCH])
+        handler.route_on_path("/items/2").try(&.method).should eq("HEAD")
+        handler.cached_routes.size.should eq(0)
+      end
+
+      it "reflects route tree replacements and later WebSocket registrations" do
+        handler = Kemal::RouteHandler.new
+        handler.add_route("GET", "/shared") { "ok" }
+        handler.allowed_methods("/shared").should eq(%w[GET HEAD])
+        handler.routes = Radix::Tree(Kemal::Route).new
+        handler.allowed_methods("/shared").should be_empty
+
+        handler.add_route("POST", "/shared") { "ok" }
+        handler.allowed_methods("/shared").should eq(["POST"])
+        ws "/shared" do |socket|
+          socket.send("hello")
+        end
+        handler.allowed_methods("/shared").should eq(%w[GET POST])
+      end
+
       it "sees routes in a tree assigned wholesale" do
         tree = Radix::Tree(Kemal::Route).new
         tree.add("/GET/preloaded", Kemal::Route.new("GET", "/preloaded") { "p" })

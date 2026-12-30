@@ -124,6 +124,7 @@ module Kemal
     # over wholesale advertises the routes it already carries instead of none.
     def routes=(routes : Radix::Tree(Route))
       @registered_methods = collect_methods(routes.root)
+      rebuild_probe_methods
       @routes = routes
     end
 
@@ -132,6 +133,15 @@ module Kemal
       @registered_methods = Set(String).new
       @cached_routes = LRUCache(String, Radix::Result(Route)).new(Kemal.config.max_route_cache_size)
       @cache_mutex = Mutex.new
+    end
+
+    # Keep registration order for route_on_path, but probe in Allow order.
+    # A standalone HEAD comes last. GET supplies its own implicit HEAD.
+    private ALLOW_ORDER = HTTP_METHODS.map(&.upcase) + ["HEAD"]
+    @probe_methods = [] of String
+
+    private def rebuild_probe_methods
+      @probe_methods = ALLOW_ORDER.select { |method| @registered_methods.includes?(method) }
     end
 
     private def collect_methods(node : Radix::Node(Route), methods = Set(String).new) : Set(String)
@@ -216,37 +226,22 @@ module Kemal
     # A `ws` route is reported as `GET`: the opening handshake is a `GET`
     # (RFC 6455 §4.1), so a path carrying one does support the method. It gets
     # no `HEAD` - the upgrade is the only thing served there, and
-    # `Kemal::WebSocketHandler` answers nothing else. The probe sits outside the
-    # `@registered_methods` shortcut above because that index only tracks HTTP
-    # routes, so a WebSocket-only app would otherwise report nothing at all. It
-    # is skipped once an HTTP route has already put `GET` in the list.
-    #
-    # It adds one lookup in a separate, WebSocket-only tree to every miss:
-    # measured at ~40ns on top of the ~490ns a two-verb probe already costs
-    # (Crystal 1.21, --release, Apple M-series), and unchanged whether or not
-    # the app registers any `ws` routes.
+    # `Kemal::WebSocketHandler` answers nothing else. Probe WebSocket routes
+    # separately so an app with no HTTP routes still advertises GET. Skip the
+    # lookup when no WebSocket routes exist or GET is already present.
     def allowed_methods(path : String) : Array(String)
       methods = [] of String
 
-      unless @registered_methods.empty?
-        {% for method in HTTP_METHODS %}
-          if @registered_methods.includes?({{ method.upcase }}) && @routes.find(radix_path({{ method.upcase }}, path)).found?
-            methods << {{ method.upcase }}
-            {% if method == "get" %}
-              methods << "HEAD"
-            {% end %}
-          end
-        {% end %}
+      @probe_methods.each do |method|
+        next if method == "HEAD" && methods.includes?("HEAD")
+        next unless @routes.find(radix_path(method, path)).found?
 
-        # There is no `head` route DSL verb, but `add_route` accepts one, so a
-        # `HEAD` route standing on its own still has to be advertised.
-        if !methods.includes?("HEAD") && @registered_methods.includes?("HEAD") &&
-           @routes.find(radix_path("HEAD", path)).found?
-          methods << "HEAD"
-        end
+        methods << method
+        methods << "HEAD" if method == "GET"
       end
 
-      if !methods.includes?("GET") && Kemal::WebSocketHandler::INSTANCE.lookup_ws_route(path).found?
+      ws = Kemal::WebSocketHandler::INSTANCE
+      if !methods.includes?("GET") && !ws.routes.root.placeholder? && ws.lookup_ws_route(path).found?
         methods.unshift("GET")
       end
 
@@ -351,7 +346,7 @@ module Kemal
 
     private def add_to_radix_tree(method, path, route)
       node = radix_path method, path
-      @registered_methods << method
+      rebuild_probe_methods if @registered_methods.add?(method)
       @routes.add node, route
     end
   end
