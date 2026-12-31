@@ -63,7 +63,7 @@ module Kemal
     alias AllParamTypes = String | Int64 | Float64 | Bool | Hash(String, JSON::Any) | Array(JSON::Any)?
 
     # A request that only reads URL params needs none of the other collections.
-    getter query : HTTP::Params { HTTP::Params.parse(@request.query.to_s) }
+    getter query : HTTP::Params { parse_params(@request.query.to_s) }
     getter json : Hash(String, AllParamTypes) { parse_json }
 
     # Keep partial uploads reachable for cleanup even if parsing later fails.
@@ -83,9 +83,11 @@ module Kemal
       grouped_files
     end
 
-    def initialize(@request : HTTP::Request, url : Hash(String, String) = {} of String => String)
+    @url : Hash(String, String)?
+
+    def initialize(@request : HTTP::Request, url : Hash(String, String)? = nil)
       # Own a copy so in-place URI decode cannot mutate a shared/cached Radix params hash.
-      @url = url.dup
+      @url = url.try(&.dup)
       @url_parsed = false
       @files_parsed = false
       @cached_body = nil
@@ -123,6 +125,11 @@ module Kemal
     private def media_type : String?
       return unless value = @request.headers["Content-Type"]?
 
+      # Common parameterized media types need no slice or case conversion.
+      return APPLICATION_JSON if value.starts_with?("application/json;")
+      return URL_ENCODED_FORM if value.starts_with?("application/x-www-form-urlencoded;")
+      return MULTIPART_FORM if value.starts_with?("multipart/form-data;")
+
       if separator = value.byte_index(';')
         value = value.byte_slice(0, separator)
       end
@@ -152,23 +159,53 @@ module Kemal
     end
 
     def url
+      url = @url ||= {} of String => String
       unless @url_parsed
-        @url.transform_values! { |value| URI.decode(value) }
+        url.transform_values! { |value| URI.decode(value) }
         @url_parsed = true
       end
-      @url
+      url
     end
 
     getter body : HTTP::Params do
       case media_type
       when URL_ENCODED_FORM
-        HTTP::Params.parse(read_raw_body)
+        parse_params(read_raw_body)
       when MULTIPART_FORM
         parse_files
         form_fields
       else
         HTTP::Params.new
       end
+    end
+
+    # Unescaped components are already contiguous in the source. Keep
+    # decoding and semicolon handling in the standard library.
+    private def parse_params(query : String) : HTTP::Params
+      return HTTP::Params.parse(query) if query.includes?('%') || query.includes?('+') || query.includes?(';')
+
+      pairs = {} of String => Array(String)
+      start = 0
+      equals = nil
+      query.to_slice.each_with_index do |byte, index|
+        case byte
+        when '='.ord
+          equals ||= index
+        when '&'.ord
+          add_pair(pairs, query, start, index, equals)
+          start = index + 1
+          equals = nil
+        end
+      end
+      add_pair(pairs, query, start, query.bytesize, equals)
+      HTTP::Params.new(pairs)
+    end
+
+    private def add_pair(pairs, query, start, finish, equals)
+      return if start == finish
+      key = query.byte_slice(start, (equals || finish) - start)
+      value = equals ? query.byte_slice(equals + 1, finish - equals - 1) : ""
+      (pairs[key] ||= Array(String).new(1)) << value
     end
 
     private def parse_files
@@ -225,6 +262,56 @@ module Kemal
       raise Kemal::Exceptions::BadRequest.new(cause: ex)
     end
 
+    # Short, flat string maps can be read directly into params. Limit
+    # speculation on other documents and delegate all escaping, UTF-8,
+    # nested values and malformed input to the standard JSON parser.
+    private struct StringObject
+      @pos = 0
+
+      def initialize(@source : String)
+      end
+
+      def parse_into(params) : Bool
+        return false if @source.bytesize > 4096 || !consume('{')
+        return false if @source.includes?('[') || @source.byte_index('{', @pos)
+        loop do
+          key = string
+          return false unless key && consume(':')
+          value = string
+          return false unless value
+          params[key] = value
+          break unless consume(',')
+        end
+        return false unless consume('}')
+        skip_space
+        @pos == @source.bytesize
+      end
+
+      private def string : String?
+        return unless consume('"')
+        start = @pos
+        while byte = @source.byte_at?(@pos)
+          @pos += 1
+          return @source.byte_slice(start, @pos - start - 1) if byte == '"'.ord
+          return if byte == '\\'.ord || byte < 32 || byte >= 127
+        end
+      end
+
+      private def consume(char : Char) : Bool
+        skip_space
+        return false unless @source.byte_at?(@pos) == char.ord
+        @pos += 1
+        true
+      end
+
+      private def skip_space
+        while byte = @source.byte_at?(@pos)
+          break unless byte == ' '.ord || byte == '\t'.ord || byte == '\n'.ord || byte == '\r'.ord
+          @pos += 1
+        end
+      end
+    end
+
     # Parses JSON request body if Content-Type is `application/json`.
     #
     # - If request body is a JSON `Hash` then all the params are parsed and added into `params`.
@@ -236,6 +323,8 @@ module Kemal
       body_str = read_raw_body
       return params if body_str.empty?
 
+      return params if StringObject.new(body_str).parse_into(params)
+      params.clear
       case json = JSON.parse(body_str).raw
       when Hash
         json.each do |key, value|

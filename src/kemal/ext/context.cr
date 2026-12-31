@@ -18,7 +18,8 @@ class HTTP::Server
     def params
       @params ||= begin
         lookup = ws_route_found? ? ws_route_lookup : route_lookup
-        Kemal::ParamParser.new(@request, lookup.params)
+        # Radix supplies an ordinary empty hash for literal routes.
+        Kemal::ParamParser.new(@request, lookup.params.empty? ? nil : lookup.params)
       end
     end
 
