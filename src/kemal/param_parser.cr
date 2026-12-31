@@ -284,28 +284,47 @@ module Kemal
 
         fields = StaticArray(Tuple(Span, Span), 32).new({ {0, 0}, {0, 0} })
         count = 0
-        loop do
-          return if count == fields.size
-          key = string_span
-          return unless key && consume(':')
-          value = string_span
-          return unless value
-          fields[count] = {key, value}
+        overflow = nil
+        valid = each_pair do |start, key, value|
+          if count < fields.size
+            fields[count] = {key, value}
+          else
+            overflow ||= start
+          end
           count += 1
-          break unless consume(',')
         end
-        return unless consume('}')
-        skip_space
-        return unless @pos == @source.bytesize
+        return unless valid
 
         # Explicit capacity starts at eight slots, while the default hash
         # only uses four for small objects.
         params = count <= 4 ? JSONParams.new : JSONParams.new(initial_capacity: count)
-        count.times do |i|
+        Math.min(count, fields.size).times do |i|
           key, value = fields[i]
           params[@source.byte_slice(*key)] = @source.byte_slice(*value)
         end
+        # Only revisit the validated suffix that did not fit on the stack.
+        if start = overflow
+          @pos = start
+          each_pair do |_, key, value|
+            params[@source.byte_slice(*key)] = @source.byte_slice(*value)
+          end
+        end
         params
+      end
+
+      private def each_pair(&) : Bool
+        loop do
+          start = @pos
+          key = string_span
+          return false unless key && consume(':')
+          value = string_span
+          return false unless value
+          yield start, key, value
+          break unless consume(',')
+        end
+        return false unless consume('}')
+        skip_space
+        @pos == @source.bytesize
       end
 
       private def possible_string_map? : Bool

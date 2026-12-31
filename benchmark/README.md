@@ -13,7 +13,7 @@ Run from the repository root after installing the shards. Use the same Crystal v
 | `crystal run --release benchmark/json_params.cr` | String maps and mixed JSON objects with a Boolean field in different positions |
 | `crystal run --release benchmark/json_response.cr` | Buffered JSON responses and direct serialization to the response IO |
 
-The JSON parameter benchmark includes 30 and 33 string fields to cover both sides of the 32-field limit. For objects up to 4 KiB, the parser can store the offsets of up to 32 unescaped ASCII string pairs before allocating the result. More fields or a different value type cause a fallback to `JSON.parse`.
+The JSON parameter benchmark includes 30 and 33 string fields. For objects up to 4 KiB, the parser validates the entire string map before allocating any keys or values. It remembers the first 32 pairs of offsets on the stack and rereads any remaining pairs. Mixed values, nested objects, escapes and non-ASCII strings use `JSON.parse`.
 
 The request benchmark also accepts `-Dbench_global_filter` or `-Dbench_path_filter` for filter dispatch.
 
