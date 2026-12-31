@@ -10,7 +10,10 @@ Run from the repository root after installing the shards. Use the same Crystal v
 | `crystal run --release benchmark/route_cache.cr -- 4` | Shared route lookups from four workers on Crystal 1.21 or later. Omit `-- 4` for one worker |
 | `crystal run --release benchmark/allowed_methods.cr` | The method probes used after a route miss |
 | `crystal run --release benchmark/static_files.cr` | Filesystem access for a miss, a small file, a conditional request and a two-byte range |
+| `crystal run --release benchmark/json_params.cr` | String maps and mixed JSON objects with a Boolean field in different positions |
 | `crystal run --release benchmark/json_response.cr` | Buffered JSON responses and direct serialization to the response IO |
+
+The JSON parameter benchmark includes 30 and 33 string fields to cover both sides of the 32-field limit. For objects up to 4 KiB, the parser can store the offsets of up to 32 unescaped ASCII string pairs before allocating the result. More fields or a different value type cause a fallback to `JSON.parse`.
 
 The request benchmark also accepts `-Dbench_global_filter` or `-Dbench_path_filter` for filter dispatch.
 
