@@ -136,11 +136,18 @@ end
 # ```
 def send_file(env : HTTP::Server::Context, path : String, mime_type : String? = nil, *, filename : String? = nil, disposition : String? = nil)
   file_path = File.expand_path(path, Dir.current)
+  Kemal.send_file_with_info(env, file_path, nil, mime_type, filename, disposition)
+end
+
+# :nodoc:
+# StaticFileHandler has already expanded the path and selected the file
+# whose metadata supplied the validators for this response.
+def Kemal.send_file_with_info(env : HTTP::Server::Context, file_path : String, filestat : File::Info?, mime_type : String?, filename : String? = nil, disposition : String? = nil)
   mime_type ||= MIME.from_filename(file_path, "application/octet-stream")
   env.response.content_type = mime_type
   env.response.headers["Accept-Ranges"] = Kemal.config.max_ranges > 0 ? "bytes" : "none"
   env.response.headers["X-Content-Type-Options"] = "nosniff"
-  filestat = File.info(file_path)
+  filestat ||= File.info(file_path)
   filesize = filestat.size
   attachment(env, filename, disposition)
 
