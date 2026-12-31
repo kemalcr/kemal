@@ -1,5 +1,6 @@
 # Unreleased
 
+- Reuse the selected static file's path and metadata within a request. Avoid a second file buffer and unnecessary reads past the requested byte ranges in `send_file`.
 - Avoid allocating lookup keys and Radix results for middleware with only prefix rules. Check literal path boundaries without building a new string.
 - Reduce per-request allocations by skipping lookups in an empty WebSocket route tree and creating context storage, query, body, JSON and upload collections on demand. Reuse filter lookup keys for built-in methods and `HEAD`. Avoid building unused parameters and full lookup keys for simple path filter matches. Prepare the `Allow` lookup order at route registration and skip empty WebSocket trees on route misses. Copy fully buffered fixed-length bodies directly, reuse evicted route cache entries and format request logs only when emitted.
 - Limit route cache churn from one-off IDs. After a burst of parameterized requests, use recent misses to prioritize paths seen again. Static routes and caches of up to 64 entries keep their original insertion policy.
