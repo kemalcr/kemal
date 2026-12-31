@@ -369,7 +369,7 @@ module Kemal
       # `error 400`, which `Kemal::ExceptionHandler` dispatches without touching
       # response headers.
       request = context.request
-      if !Utils.valid_method?(request.method) || Utils.malformed_request_target?(request.method, request.path)
+      if !Utils.valid_method?(request.method) || Utils.malformed_request_target?(request.method, request.kemal_path)
         context.response.headers["Connection"] = "close"
         raise Kemal::Exceptions::BadRequest.new
       end
