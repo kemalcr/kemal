@@ -96,4 +96,30 @@ class HTTP::Server::Response
       end
     end
   {% end %}
+
+  # Keep the original transport available to WebSockets and other upgrades.
+  def upgrade(&block : IO ->) : Nil
+    if (io = @io).is_a?(Kemal::PipelineIO)
+      previous_def { block.call(io.release) }
+    else
+      previous_def(&block)
+    end
+  end
+
+  class Output
+    # Only batch implicit final writes. Explicit closes, flushes, upgrades
+    # and streamed bodies keep their normal synchronous flush behavior.
+    def close : Nil
+      if (io = @io).is_a?(Kemal::PipelineIO) && !response.answered? && !response.wrote_headers?
+        io.finishing = true
+        begin
+          previous_def
+        ensure
+          io.finishing = false
+        end
+      else
+        previous_def
+      end
+    end
+  end
 end

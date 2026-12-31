@@ -35,6 +35,10 @@ module Kemal
     property shutdown_timeout : Time::Span
     property serve_static : (Bool | Hash(String, Bool))
     property static_headers : (HTTP::Server::Context, String, File::Info ->)?
+    # Combine final writes when more input is already buffered on a plain
+    # TCP connection. Disable for CPU-bound handlers that do not yield and
+    # need each pipelined response sent before the next handler starts.
+    property? pipeline_responses : Bool = true
     property? powered_by_header : Bool = false
     # Maximum cached route results. Zero disables the cache.
     getter max_route_cache_size : Int32
@@ -149,6 +153,7 @@ module Kemal
     # this after each example; a setting `clear` forgets is one that leaks from the
     # example that set it into the next.
     def clear
+      @pipeline_responses = true
       @powered_by_header = false
       @router_included = false
       @handler_position = 0
