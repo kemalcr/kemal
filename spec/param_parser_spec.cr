@@ -70,6 +70,19 @@ describe "ParamParser" do
     end
   end
 
+  it "preserves values and field order at the string map limit and on late fallback" do
+    headers = HTTP::Headers{"Content-Type" => "application/json"}
+    [1, 30, 32, 33].each do |count|
+      fields = count.times.join(",") { |i| %("key#{i}":"value#{i}") }
+      [%({#{fields}}), %({"flag":true,#{fields}}), %({#{fields},"flag":true}),
+       %({#{fields},"flag":true,"after":"last"}), %({#{fields},"flag":false }), %({#{fields},"key0":null}), %({#{fields},"tail":"한글"}), %({#{fields},"tail":"a\\nb"})].each do |source|
+        request = HTTP::Request.new("POST", "/", headers, source)
+        params = Kemal::ParamParser.new(request).json
+        params.to_a.should eq(JSON.parse(source).as_h.transform_values(&.raw).to_a)
+      end
+    end
+  end
+
   it "rejects malformed string maps even after reading a valid prefix" do
     [%({"a":"b",}), %({"k":"v"}{}), %({"a":"b" "c":"d"}), %({"a":"b\nc"}), %({"a":"b","c":}), %({"a":"x")].each do |source|
       request = HTTP::Request.new("POST", "/", HTTP::Headers{"Content-Type" => "application/json"}, source)

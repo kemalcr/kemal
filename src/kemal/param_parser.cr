@@ -262,6 +262,8 @@ module Kemal
       raise Kemal::Exceptions::BadRequest.new(cause: ex)
     end
 
+    private alias JSONParams = Hash(String, AllParamTypes)
+
     # Short, flat string maps can be read directly into params. Limit
     # speculation on other documents and delegate all escaping, UTF-8,
     # nested values and malformed input to the standard JSON parser.
@@ -271,28 +273,57 @@ module Kemal
       def initialize(@source : String)
       end
 
-      def parse_into(params) : Bool
-        return false if @source.bytesize > 4096 || !consume('{')
-        return false if @source.includes?('[') || @source.byte_index('{', @pos)
+      # Store only byte offsets until the whole object matches. A late
+      # fallback can then use the standard parser without discarding strings.
+      # Bound stack storage to 512 bytes (32 pairs of spans).
+      private alias Span = Tuple(Int32, Int32)
+
+      def parse : JSONParams?
+        return if @source.bytesize > 4096 || !consume('{')
+        return unless possible_string_map?
+
+        fields = StaticArray(Tuple(Span, Span), 32).new({ {0, 0}, {0, 0} })
+        count = 0
         loop do
-          key = string
-          return false unless key && consume(':')
-          value = string
-          return false unless value
-          params[key] = value
+          return if count == fields.size
+          key = string_span
+          return unless key && consume(':')
+          value = string_span
+          return unless value
+          fields[count] = {key, value}
+          count += 1
           break unless consume(',')
         end
-        return false unless consume('}')
+        return unless consume('}')
         skip_space
-        @pos == @source.bytesize
+        return unless @pos == @source.bytesize
+
+        # Explicit capacity starts at eight slots, while the default hash
+        # only uses four for small objects.
+        params = count <= 4 ? JSONParams.new : JSONParams.new(initial_capacity: count)
+        count.times do |i|
+          key, value = fields[i]
+          params[@source.byte_slice(*key)] = @source.byte_slice(*value)
+        end
+        params
       end
 
-      private def string : String?
+      private def possible_string_map? : Bool
+        # A compact object ending in a non-string value can fall back
+        # before scanning a long prefix. Whitespace still goes through parsing.
+        if @source.ends_with?('}')
+          last = @source.byte_at(@source.bytesize - 2)
+          return false unless last == '"'.ord || space?(last)
+        end
+        !@source.includes?('[') && @source.byte_index('{', @pos).nil?
+      end
+
+      private def string_span : Span?
         return unless consume('"')
         start = @pos
         while byte = @source.byte_at?(@pos)
           @pos += 1
-          return @source.byte_slice(start, @pos - start - 1) if byte == '"'.ord
+          return {start, @pos - start - 1} if byte == '"'.ord
           return if byte == '\\'.ord || byte < 32 || byte >= 127
         end
       end
@@ -304,9 +335,13 @@ module Kemal
         true
       end
 
+      private def space?(byte)
+        byte == ' '.ord || byte == '\t'.ord || byte == '\n'.ord || byte == '\r'.ord
+      end
+
       private def skip_space
         while byte = @source.byte_at?(@pos)
-          break unless byte == ' '.ord || byte == '\t'.ord || byte == '\n'.ord || byte == '\r'.ord
+          break unless space?(byte)
           @pos += 1
         end
       end
@@ -317,25 +352,27 @@ module Kemal
     # - If request body is a JSON `Hash` then all the params are parsed and added into `params`.
     # - If request body is a JSON `Array` it's added into `params` as `_json` and can be accessed like `params["_json"]`.
     private def parse_json
-      params = {} of String => AllParamTypes
-      return params unless json_body?
+      return JSONParams.new unless json_body?
 
       body_str = read_raw_body
-      return params if body_str.empty?
+      return JSONParams.new if body_str.empty?
 
-      return params if StringObject.new(body_str).parse_into(params)
-      params.clear
+      if params = StringObject.new(body_str).parse
+        return params
+      end
+
       case json = JSON.parse(body_str).raw
       when Hash
+        params = json.size <= 4 ? JSONParams.new : JSONParams.new(initial_capacity: json.size)
         json.each do |key, value|
           params[key] = value.raw
         end
+        params
       when Array
-        params["_json"] = json
+        {"_json" => json} of String => AllParamTypes
       else
-        # Ignore non Array or Hash json values
+        JSONParams.new
       end
-      params
     rescue ex : JSON::ParseException
       raise Kemal::Exceptions::BadRequest.new(cause: ex)
     end
