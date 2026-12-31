@@ -4,6 +4,10 @@ require "../src/kemal"
 Kemal.config.logging = false
 Kemal.config.serve_static = false
 Kemal.config.env = "production"
+{% if flag?(:bench_pipeline) %}
+  Kemal.config.pipeline_responses = true
+{% end %}
+
 get "/plain" { "OK" }
 get "/items/:id" { |env| env.params.url["id"] }
 get "/search" { |env| env.params.query["q"] }

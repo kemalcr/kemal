@@ -43,6 +43,8 @@ For allocations, use the unweighted mean of the first parameterized GET, query G
 
 ### When responses can share a write
 
+By default Kemal flushes responses synchronously. Set `Kemal.config.pipeline_responses = true` before `Kemal.run` to enable batching, or build the benchmark server with `-Dbench_pipeline` to measure it.
+
 Kemal's built-in server can combine the final writes of consecutive HTTP/1.1 responses on a plain TCP connection. This only applies when more bytes are already in the socket's input buffer. An independent writer fiber can flush the first response if the next request is incomplete or its handler yields. No timer waits for another request. The socket buffer bounds the amount of pending output.
 
-A CPU-bound handler that runs without yielding can delay the preceding response on the same pipeline. Set `Kemal.config.pipeline_responses = false` before `Kemal.run` to flush synchronously between requests. Explicit response flushes, TLS and custom servers are unaffected. Measure depth 1 separately to see behavior without pipelining.
+A CPU-bound handler that runs without yielding can delay the preceding response on the same pipeline. Explicit response flushes, TLS and custom servers are unaffected. Measure depth 1 separately to see behavior without pipelining.

@@ -17,11 +17,12 @@ private def pipeline_get(path)
 end
 
 describe Kemal::PipelineServer do
-  it "allows apps to keep synchronous response delivery" do
-    config = Kemal::Config.new
-    config.pipeline_responses?.should be_true
-    config.pipeline_responses = false
-    config.pipeline_responses?.should be_false
+  it "requires explicit opt-in, including after a configuration reset" do
+    Kemal::Config.new.pipeline_responses?.should be_false
+    Kemal.config.pipeline_responses = true
+    Kemal.config.pipeline_responses?.should be_true
+    Kemal.config.clear
+    Kemal.config.pipeline_responses?.should be_false
   end
 
   it "delivers an explicit flush before the handler returns" do

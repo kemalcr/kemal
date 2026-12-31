@@ -1,6 +1,6 @@
 # Unreleased
 
-- Combine final writes for pipelined HTTP/1.1 responses on plain TCP connections in Kemal's built-in server. Set `Kemal.config.pipeline_responses = false` before `Kemal.run` to keep synchronous delivery between requests. Explicit flushes, upgrades, TLS and custom servers keep their existing behavior.
+- Add optional write batching for pipelined HTTP/1.1 responses on plain TCP. Set `Kemal.config.pipeline_responses = true` before `Kemal.run` to enable it. Synchronous delivery remains the default because a CPU-bound handler can delay an earlier response on the same connection.
 - Reduce allocations for plain request paths, response fields, unescaped query and form parameters, and small JSON string maps.
 
 - Reuse the selected static file's path and metadata within a request. Avoid a second file buffer and unnecessary reads past the requested byte ranges in `send_file`.
