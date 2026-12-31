@@ -105,7 +105,7 @@ module Kemal
 
       return true if path == prefix
 
-      path.starts_with?("#{prefix}/")
+      path.starts_with?(prefix) && path.byte_at?(prefix.bytesize) == '/'.ord
     end
 
     # Parses an `Accept-Encoding` field value into its content codings and their qvalues

@@ -80,7 +80,9 @@ module Kemal
     end
 
     private def match_name?(name : String, verb : String, path : String) : Bool
-      return true if @tree.find("#{name}/#{HandlerInterface.radix_method(verb)}#{path}").found?
+      # Prefix rules live outside this tree. Check the root at lookup time
+      # because middleware can also register exact routes directly.
+      return true if !@tree.root.placeholder? && @tree.find("#{name}/#{HandlerInterface.radix_method(verb)}#{path}").found?
 
       @prefixes[name]?.try(&.any?(&.match?(verb, path))) || false
     end

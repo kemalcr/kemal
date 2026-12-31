@@ -681,6 +681,21 @@ describe "Handler" do
     guarded(ConfiguredGuard.new("admin", ["/admin", "/api/*"], "post")).should eq(["POST /admin", "POST /api/x", "POST /api/login"])
   end
 
+  it "checks prefix boundaries in bytes and picks up later exact routes" do
+    tree = Radix::Tree(String).new
+    rules = Kemal::HandlerRules.new("Guard", tree)
+    rules.add("only", "Guard", ["/서울/*"], "GET")
+
+    rules.match?("GET", "/서울", "Guard", nil).should be_true
+    rules.match?("GET", "/서울/items", "Guard", nil).should be_true
+    rules.match?("GET", "/서울역/items", "Guard", nil).should be_false
+    rules.match?("POST", "/서울/items", "Guard", nil).should be_false
+
+    tree.add("Guard/GET/other", "/GET/other")
+    rules.match?("GET", "/other", "Guard", nil).should be_true
+    rules.match?("GET", "/서울/items", "Guard", nil).should be_true
+  end
+
   it "matches a param and a glob in the path of a prefix rule" do
     handler = ConfiguredGuard.new(1, ["/users/:id/*", "/users/:name/posts/*"])
     use handler
