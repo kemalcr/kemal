@@ -1,5 +1,8 @@
 # Unreleased
 
+- Combine final writes for pipelined HTTP/1.1 responses on plain TCP connections in Kemal's built-in server. Set `Kemal.config.pipeline_responses = false` before `Kemal.run` to keep synchronous delivery between requests. Explicit flushes, upgrades, TLS and custom servers keep their existing behavior.
+- Reduce allocations for plain request paths, response fields, unescaped query and form parameters, and small JSON string maps.
+
 - Reuse the selected static file's path and metadata within a request. Avoid a second file buffer and unnecessary reads past the requested byte ranges in `send_file`.
 - Avoid allocating lookup keys and Radix results for middleware with only prefix rules. Check literal path boundaries without building a new string.
 - Reduce per-request allocations by skipping lookups in an empty WebSocket route tree and creating context storage, query, body, JSON and upload collections on demand. Reuse filter lookup keys for built-in methods and `HEAD`. Avoid building unused parameters and full lookup keys for simple path filter matches. Prepare the `Allow` lookup order at route registration and skip empty WebSocket trees on route misses. Copy fully buffered fixed-length bodies directly, reuse evicted route cache entries and format request logs only when emitted.
