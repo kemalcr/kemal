@@ -18,4 +18,25 @@ The request benchmark also accepts `-Dbench_global_filter` or `-Dbench_path_filt
 
 - Times are elapsed time divided by the number of operations. With multiple workers this measures aggregate throughput. Measure individual client latencies separately.
 - Bytes per request come from the GC's cumulative allocation counter. Peak resident memory and GC frequency can change independently. Keep heap settings consistent between runs.
-- These benchmarks omit network I/O. Verify changes over HTTP with representative request sizes and concurrency. In particular, JSON written directly to a response can flush headers earlier, and a file served from the OS cache behaves differently from a cold read.
+- The Crystal microbenchmarks above omit network I/O. Verify changes over HTTP with representative request sizes and concurrency. In particular, JSON written directly to a response can flush headers earlier, and a file served from the OS cache behaves differently from a cold read.
+
+## HTTP measurements
+
+Build the server in release mode and start it in a separate terminal. Use the loopback address printed by the server in place of `127.0.0.1:PORT`. The client requires Go and only uses the standard library.
+
+```sh
+crystal build --release benchmark/server.cr -o /tmp/kemal-server
+go build -o /tmp/kemal-load benchmark/load.go
+/tmp/kemal-server
+```
+
+```sh
+/tmp/kemal-load -addr 127.0.0.1:PORT -connections 16 -depth 4
+/tmp/kemal-load -addr 127.0.0.1:PORT -connections 256 -depth 1
+```
+
+The columns are connections, pipeline depth, measured requests, requests per second, p50 and p99 in microseconds. Each connection warms up for at least 10% of its measured batches. The client sends the next batch after reading the last response of the current batch. Latencies start before writing the batch and end after reading each full response. Use depth 1 for individual request latency. This closed-loop test includes client scheduling and loopback overhead and does not simulate a fixed arrival rate.
+
+Compare throughput at 16 × 4 and p99 at 256 × 1. Alternate revisions, restarting the server for each run. Keep the client, CPU and GC settings fixed. Check CPU time and peak resident memory alongside throughput.
+
+For allocations, use the unweighted mean of the first parameterized GET, query GET and JSON POST in `requests.cr`. The JSON body is a small string map. Also run `crystal run --release -Dbench_wire benchmark/requests.cr` to include HTTP request parsing from a memory buffer and a mixed, nested JSON example. These additional cases omit socket I/O and the server connection loop.

@@ -125,3 +125,22 @@ end
     end
   end
 {% end %}
+
+{% if flag?(:bench_wire) %}
+  # Include HTTP parsing and fixed-length body framing on the same paths.
+  # Rewind the connection buffer between requests, not the parsed request.
+  simple = %({"value":"OK"})
+  mixed = %({"value":"OK","count":3,"options":{"active":true}})
+  {
+    "wire GET /items"  => "GET /items/OK HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    "wire GET /search" => "GET /search?q=OK&limit=10 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    "wire POST /json"  => "POST /json HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: #{simple.bytesize}\r\n\r\n#{simple}",
+    "wire POST mixed"  => "POST /json HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: #{mixed.bytesize}\r\n\r\n#{mixed}",
+  }.each do |label, wire|
+    input = IO::Memory.new(wire)
+    measure(handler, label) do
+      input.rewind
+      HTTP::Request.from_io(input).as(HTTP::Request)
+    end
+  end
+{% end %}
