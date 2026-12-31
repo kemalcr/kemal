@@ -1,5 +1,6 @@
 # Unreleased
 
+- Avoid allocating lookup keys and Radix results for middleware with only prefix rules. Check literal path boundaries without building a new string.
 - Reduce per-request allocations by skipping lookups in an empty WebSocket route tree and creating context storage, query, body, JSON and upload collections on demand. Reuse filter lookup keys for built-in methods and `HEAD`. Avoid building unused parameters and full lookup keys for simple path filter matches. Prepare the `Allow` lookup order at route registration and skip empty WebSocket trees on route misses. Copy fully buffered fixed-length bodies directly, reuse evicted route cache entries and format request logs only when emitted.
 - Limit route cache churn from one-off IDs. After a burst of parameterized requests, use recent misses to prioritize paths seen again. Static routes and caches of up to 64 entries keep their original insertion policy.
 - Refresh cached matches when the route tree is replaced or a more specific route is added, including explicit `HEAD` routes that replace a cached `GET` fallback. Apply `max_route_cache_size` to the application router and disable caching when it is zero.
