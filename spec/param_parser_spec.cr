@@ -33,6 +33,63 @@ def multipart_files_body(names : Enumerable(String), boundary = "AaB03x")
 end
 
 describe "ParamParser" do
+  it "keeps empty URL params local and preserves caller-supplied hash defaults" do
+    request = HTTP::Request.new("GET", "/")
+    parser = Kemal::ParamParser.new(request)
+    parser.url["id"] = "local"
+    parser.url["id"].should eq("local")
+    Kemal::ParamParser.new(request).url.should be_empty
+    defaults = Hash(String, String).new { "fallback" }
+    Kemal::ParamParser.new(request, defaults).url["id"].should eq("fallback")
+    parser.update_url_params({"id" => "a%2520b"})
+    parser.url["id"].should eq("a%20b")
+    parser.update_url_params({} of String => String)
+    parser.url.should be_empty
+  end
+
+  it "preserves standard query and form parsing including empty repeated values" do
+    ["", "a", "&&", "=&&a&b=&=v", "a=&a=2&a&b=x=y", "a=b;z=1", "a=b+c", "%20=x&b=%2F", "a=%zz"].each do |source|
+      expected = HTTP::Params.parse(source)
+      headers = HTTP::Headers{"Content-Type" => "application/x-www-form-urlencoded; charset=UTF-8"}
+      parser = Kemal::ParamParser.new(HTTP::Request.new("POST", "/?#{source}", headers, source))
+      parser.query.should eq(expected)
+      parser.body.should eq(expected)
+    end
+  end
+
+  it "matches JSON.parse for flat, escaped, mixed and nested objects" do
+    [
+      %({}), %({"":""}), %({"k":"v","k":"later"}), " \t{ \"a\" \n: \"x\", \"b\": \"y\" }\r\n",
+      %({"a":"x","b":true,"c":null,"d":1.5}), %({"a":"x","b":[1,2],"c":{"d":42}}),
+      %({"k":"한글"}), %({"a":"\\u0061","b":"\\""}), %({"x":"#{"a" * 4096}"}),
+    ].each do |source|
+      request = HTTP::Request.new("POST", "/", HTTP::Headers{"Content-Type" => "application/json"}, source)
+      parser = Kemal::ParamParser.new(request)
+      parser.json.should eq(JSON.parse(source).as_h.transform_values(&.raw))
+      parser.raw_body.should eq(source)
+    end
+  end
+
+  it "preserves values and field order across the offset buffer boundary and on late fallback" do
+    headers = HTTP::Headers{"Content-Type" => "application/json"}
+    [1, 30, 32, 33, 80].each do |count|
+      fields = count.times.join(",") { |i| %("key#{i}":"value#{i}") }
+      [%({#{fields}}), %({"flag":true,#{fields}}), %({#{fields},"flag":true}),
+       %({#{fields}, "key0":"changed", "tail":""}), %({#{fields},"flag":true,"after":"last"}), %({#{fields},"flag":false }), %({#{fields},"key0":null}), %({#{fields},"tail":"한글"}), %({#{fields},"tail":"a\\nb"})].each do |source|
+        request = HTTP::Request.new("POST", "/", headers, source)
+        params = Kemal::ParamParser.new(request).json
+        params.to_a.should eq(JSON.parse(source).as_h.transform_values(&.raw).to_a)
+      end
+    end
+  end
+
+  it "rejects malformed string maps even after reading a valid prefix" do
+    [%({"a":"b",}), %({"k":"v"}{}), %({"a":"b" "c":"d"}), %({"a":"b\nc"}), %({"a":"b","c":}), %({"a":"x")].each do |source|
+      request = HTTP::Request.new("POST", "/", HTTP::Headers{"Content-Type" => "application/json"}, source)
+      expect_raises(Kemal::Exceptions::BadRequest) { Kemal::ParamParser.new(request).json }
+    end
+  end
+
   it "retains edits to each parameter collection across repeated reads" do
     parser = Kemal::ParamParser.new(json_request("application/json"), {"id" => "%2520"})
 

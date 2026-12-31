@@ -1,4 +1,24 @@
 class HTTP::Server::Response
+  # :nodoc:
+  def kemal_headers! : Nil
+    @kemal_headers = true
+  end
+
+  @kemal_headers = false
+
+  # Keep the standard wire format and header order, without wrapping
+  # single values in temporary arrays. Leave unrelated servers alone.
+  protected def write_headers
+    return previous_def unless @kemal_headers
+
+    @io << @version << ' ' << @status.code << ' ' << status_message << "\r\n"
+    headers.each_kemal_field do |name, value|
+      @io << name << ": " << value << "\r\n"
+    end
+    @io << "\r\n"
+    @wrote_headers = true
+  end
+
   # Returns `true` if the response headers have already been written to the
   # client. Once the headers are sent, the status code and headers can no
   # longer be modified.
@@ -36,6 +56,7 @@ class HTTP::Server::Response
   # :nodoc:
   def reset : Nil
     @answered = false
+    @kemal_headers = false
     previous_def
   end
 
@@ -75,4 +96,30 @@ class HTTP::Server::Response
       end
     end
   {% end %}
+
+  # Keep the original transport available to WebSockets and other upgrades.
+  def upgrade(&block : IO ->) : Nil
+    if (io = @io).is_a?(Kemal::PipelineIO)
+      previous_def { block.call(io.release) }
+    else
+      previous_def(&block)
+    end
+  end
+
+  class Output
+    # Only batch implicit final writes. Explicit closes, flushes, upgrades
+    # and streamed bodies keep their normal synchronous flush behavior.
+    def close : Nil
+      if (io = @io).is_a?(Kemal::PipelineIO) && !response.answered? && !response.wrote_headers?
+        io.finishing = true
+        begin
+          previous_def
+        ensure
+          io.finishing = false
+        end
+      else
+        previous_def
+      end
+    end
+  end
 end

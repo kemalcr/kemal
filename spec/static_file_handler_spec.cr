@@ -232,6 +232,23 @@ describe Kemal::StaticFileHandler do
       end
     end
 
+    it "passes the selected representation's path and size to static_headers" do
+      with_precompressed_asset do |dir, _source|
+        static_headers do |env, path, info|
+          env.response.headers["X-Asset"] = File.basename(path)
+          env.response.headers["X-Size"] = info.size.to_s
+        end
+
+        {"gzip" => "app.js.gz", "identity" => "app.js"}.each do |coding, name|
+          headers = HTTP::Headers{"Accept-Encoding" => coding}
+          response = handle HTTP::Request.new("GET", "/app.js", headers), decompress: false, public_dir: dir
+          response.headers["X-Asset"].should eq(name)
+          response.headers["X-Size"].should eq(File.size(File.join(dir, name)).to_s)
+          response.body.should eq(File.read(File.join(dir, name)))
+        end
+      end
+    end
+
     it "should serve the original file when the client does not accept gzip" do
       with_precompressed_asset do |dir, source|
         response = handle HTTP::Request.new("GET", "/app.js"), decompress: false, public_dir: dir

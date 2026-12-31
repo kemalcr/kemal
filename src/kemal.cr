@@ -46,7 +46,11 @@ module Kemal
     # A test environment does not listen, so it has no signal to trap.
     setup_trap_signal if trap_signal && config.env != "test"
 
-    server = config.server ||= HTTP::Server.new(config.handlers)
+    server = config.server ||= if config.pipeline_responses?
+                                 Kemal::PipelineServer.new(config.handlers)
+                               else
+                                 HTTP::Server.new(config.handlers)
+                               end
 
     config.running = true
 

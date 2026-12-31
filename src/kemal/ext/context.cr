@@ -18,7 +18,8 @@ class HTTP::Server
     def params
       @params ||= begin
         lookup = ws_route_found? ? ws_route_lookup : route_lookup
-        Kemal::ParamParser.new(@request, lookup.params)
+        # Radix supplies an ordinary empty hash for literal routes.
+        Kemal::ParamParser.new(@request, lookup.params.empty? ? nil : lookup.params)
       end
     end
 
@@ -44,7 +45,7 @@ class HTTP::Server
     # Optimized: Cache route lookup result to avoid redundant lookups
     # when called multiple times (e.g., route_found?, route, params)
     def route_lookup
-      @cached_route_lookup ||= Kemal::RouteHandler::INSTANCE.lookup_route(@request.method.as(String), @request.path)
+      @cached_route_lookup ||= Kemal::RouteHandler::INSTANCE.lookup_route(@request.method.as(String), @request.kemal_path)
     end
 
     # Clears the cached route lookup and updates params with new route. Used by handlers that
@@ -53,7 +54,7 @@ class HTTP::Server
       @cached_route_lookup = nil
       params = @params
       if params
-        new_lookup = Kemal::RouteHandler::INSTANCE.lookup_route(@request.method.as(String), @request.path)
+        new_lookup = Kemal::RouteHandler::INSTANCE.lookup_route(@request.method.as(String), @request.kemal_path)
         @cached_route_lookup = new_lookup
         params.update_url_params(new_lookup.params)
       end

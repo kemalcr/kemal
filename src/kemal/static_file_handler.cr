@@ -103,7 +103,7 @@ module Kemal
       # `application/octet-stream` because `app.js.gz` has no media type of its own.
       # `send_file` leaves a body that already carries a `Content-Encoding` alone.
       private def serve_file(context : HTTP::Server::Context, file_info, file_path : Path, original_file_path : Path, last_modified : Time)
-        send_static_file(context, file_path.to_s, MIME.from_filename(original_file_path.to_s, "application/octet-stream"))
+        send_static_file(context, file_path.to_s, file_info, MIME.from_filename(original_file_path.to_s, "application/octet-stream"))
       end
 
       # The stdlib adds the trailing slash to a directory URL whenever its own
@@ -186,7 +186,7 @@ module Kemal
               context.response.status_code = 304
               return
             end
-            send_static_file(context, file_path)
+            send_static_file(context, file_path, index_info)
           elsif config.is_a?(Hash) && config.fetch("dir_listing", false)
             context.response.content_type = "text/html; charset=utf-8"
             directory_listing(context.response, request_path, file_path)
@@ -194,8 +194,8 @@ module Kemal
             call_next(context)
           end
         elsif is_file
-          file_size = File.size(file_path)
-          last_modified = modification_time(file_path)
+          file_size = file_info.size
+          last_modified = file_info.modification_time
           add_cache_headers(context.response.headers, last_modified)
           add_negotiation_headers(context, file_path.to_s, file_size)
 
@@ -203,14 +203,10 @@ module Kemal
             context.response.status_code = 304
             return
           end
-          send_static_file(context, file_path.to_s)
+          send_static_file(context, file_path.to_s, file_info)
         else # Not a normal file (FIFO/device/socket)
           call_next(context)
         end
-      end
-
-      private def modification_time(file_path)
-        File.info(file_path).modification_time
       end
     {% end %}
 
@@ -250,8 +246,8 @@ module Kemal
     # does: a `500` would put the absolute path on the development error page and
     # confirm to the client that the file is there. `respond_with_status` drops the
     # cache and negotiation headers already derived from the file for the same reason.
-    private def send_static_file(context : HTTP::Server::Context, path : String, mime_type : String? = nil) : Nil
-      send_file(context, path, mime_type)
+    private def send_static_file(context : HTTP::Server::Context, path : String, info : File::Info, mime_type : String? = nil) : Nil
+      Kemal.send_file_with_info(context, path, info, mime_type)
     rescue File::Error
       context.response.respond_with_status(:not_found)
     end

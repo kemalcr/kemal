@@ -126,6 +126,19 @@ private def slow_request(port : Int32) : Channel(HTTP::Client::Response | Except
 end
 
 describe "Run" do
+  it "uses the standard server by default" do
+    run(<<-'CR').should contain("standard server: true")
+      Kemal.run { |config| puts "standard server: #{config.server.class == HTTP::Server}" }
+      CR
+  end
+
+  it "selects the pipeline server only when enabled before startup" do
+    run(<<-'CR').should contain("pipeline server: true")
+      Kemal.config.pipeline_responses = true
+      Kemal.run { |config| puts "pipeline server: #{config.server.is_a?(Kemal::PipelineServer)}" }
+      CR
+  end
+
   it "runs a code block after starting" do
     run(<<-CR).should contain("started")
       Kemal.run do
