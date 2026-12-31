@@ -264,6 +264,10 @@ private def multipart(file, env : HTTP::Server::Context, ranges : Array({Int64, 
   # See https://www.rfc-editor.org/rfc/rfc9110#section-14.4 and
   # https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7
 
+  # IO.copy already has a buffer. Avoid allocating a second one and
+  # reading past each requested range before the next seek or close.
+  file.read_buffering = false
+
   if ranges.size == 1
     # Single range - send as regular partial content
     startb, endb = ranges[0]
